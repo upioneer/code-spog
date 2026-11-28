@@ -112,31 +112,17 @@ impl EventHandler {
                         }
                     }
                     Ok(Some(evt)) = poll_fut => {
-                        match evt {
-                            CrosstermEvent::Key(key) => {
-                                // Windows emits Press/Repeat/Release; drop Release to prevent double triggers.
-                                if key.kind != KeyEventKind::Release
-                                    && tx.send(AppEvent::Key(key)).is_err()
-                                {
-                                    break;
-                                }
+                        let mapped = match evt {
+                            CrosstermEvent::Key(key) if key.kind != KeyEventKind::Release => {
+                                Some(AppEvent::Key(key))
                             }
-                            CrosstermEvent::Mouse(mouse) => {
-                                if tx.send(AppEvent::Mouse(mouse)).is_err() {
-                                    break;
-                                }
-                            }
-                            CrosstermEvent::Paste(text) => {
-                                if tx.send(AppEvent::Paste(text)).is_err() {
-                                    break;
-                                }
-                            }
-                            CrosstermEvent::Resize(w, h) => {
-                                if tx.send(AppEvent::Resize(w, h)).is_err() {
-                                    break;
-                                }
-                            }
-                            _ => {}
+                            CrosstermEvent::Mouse(mouse) => Some(AppEvent::Mouse(mouse)),
+                            CrosstermEvent::Paste(text) => Some(AppEvent::Paste(text)),
+                            CrosstermEvent::Resize(w, h) => Some(AppEvent::Resize(w, h)),
+                            _ => None,
+                        };
+                        if mapped.is_some_and(|app_evt| tx.send(app_evt).is_err()) {
+                            break;
                         }
                     }
                 }
