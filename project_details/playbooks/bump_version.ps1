@@ -44,6 +44,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $TapePath = "project_details/assets/demo.tape"
 $ChangelogDir = "project_details\changelog\v$NewVersion"
+$RunTapeScript = ".skills\changelog-plus\scripts\run-tape.ps1"
 if (Test-Path $TapePath) {
     $tapeText = Get-Content -Raw -Path $TapePath
     $piiPatterns = @($env:USERNAME, $env:COMPUTERNAME, '/mnt/', '/home/', 'C:\', '\Users\', 'wsl.localhost')
@@ -54,39 +55,47 @@ if (Test-Path $TapePath) {
         }
     }
 
-    $vhsCommand = $null
     $isWin = $IsWindows -or ($PSVersionTable.Platform -match 'Win') -or ($env:OS -match 'Windows')
-
     if ($isWin) {
-        if ((Get-Command wsl -ErrorAction SilentlyContinue) -and (wsl bash -c "export PATH='/usr/local/bin:'`"`$PATH`"; command -v vhs")) {
-            $wslPath = (wsl wslpath -u "$($PWD.Path)").Trim()
-            $wslTapePath = $TapePath -replace '\\', '/'
-            $script = @"
-export PATH="/usr/local/bin:`$PATH"
-cd '$wslPath'
-vhs '$wslTapePath'
-"@
-            $script = $script -replace "`r`n", "`n"
-            [IO.File]::WriteAllText("$PWD/run_vhs.sh", $script)
-            $vhsCommand = "wsl bash run_vhs.sh; rm run_vhs.sh"
+        if (-not (Get-Command wsl -ErrorAction SilentlyContinue)) {
+            Write-Error "WSL is required for headless VHS capture on Windows."
+            exit 1
         }
-    } elseif (Get-Command vhs -ErrorAction SilentlyContinue) {
-        $vhsCommand = "vhs $TapePath"
+        Write-Host "Compiling Linux capture binary via WSL..." -ForegroundColor Cyan
+        $wslRoot = (wsl wslpath -u "$($PWD.Path)").Trim()
+        wsl bash -lc "cd '$wslRoot' && cargo build --target-dir target/wsl --bin code-spog"
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Linux capture build failed in WSL."
+            exit 1
+        }
     }
 
-    if ($vhsCommand) {
-        Invoke-Expression $vhsCommand
-        if (-not (Test-Path $ChangelogDir)) {
-            New-Item -ItemType Directory -Force -Path $ChangelogDir | Out-Null
-        }
-        foreach ($asset in @('demo.gif', 'demo.png', 'demo_main.png', 'demo_final.png')) {
-            if (Test-Path $asset) {
-                Move-Item -Force $asset "$ChangelogDir\$asset"
-            }
+    if (Test-Path $RunTapeScript) {
+        & $RunTapeScript -TapePath $TapePath -Version $NewVersion
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Changelog Plus tape capture failed."
+            exit 1
         }
     } else {
-        Write-Host "Notice: 'vhs' not available. Skipping automated TUI capture." -ForegroundColor Yellow
+        Write-Error "Missing Changelog Plus runner: $RunTapeScript"
+        exit 1
+    }
+
+    if (Test-Path 'target\wsl') {
+        Remove-Item -Recurse -Force 'target\wsl' -ErrorAction SilentlyContinue
+    }
+
+    $gifPath = Join-Path $ChangelogDir 'demo.gif'
+    if (-not (Test-Path $gifPath)) {
+        Write-Error "Failure gate: $gifPath missing after capture."
+        exit 1
+    }
+    $gifBytes = [IO.File]::ReadAllBytes($gifPath)
+    $gifHeader = [System.Text.Encoding]::ASCII.GetString($gifBytes, 0, [Math]::Min(6, $gifBytes.Length))
+    if ($gifHeader -ne 'GIF89a') {
+        Write-Error "Failure gate: $gifPath does not have valid GIF89a header."
+        exit 1
     }
 }
 
-Write-Host "Version bump complete! Create $ChangelogDir\readme.md before committing." -ForegroundColor Yellow
+Write-Host "Version bump complete! Update $ChangelogDir\readme.md and root readme.md before committing." -ForegroundColor Yellow

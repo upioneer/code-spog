@@ -13,6 +13,8 @@ The Single Pane of Glass for CLI Coding Agents.
 
 Code SPOG (`code-spog` and `spog`) is a Windows first (ConPTY), cross platform native Rust terminal multiplexer built specifically for CLI agentic coding workflows. It eliminates multi terminal setup friction and reboot recovery pain while maintaining visual, theme, and lockfile synergy with `code-scaffold`.
 
+![Code SPOG Demo](project_details/changelog/v0.1.0/demo.gif)
+
 ## Key Features (v0.1.0)
 
 * **First Run Onboarding**: Guided setup for parent project folders, pinned paths, installed harness detection, keymap preset, and `code-scaffold` theme carry over.
@@ -24,6 +26,8 @@ Code SPOG (`code-spog` and `spog`) is a Windows first (ConPTY), cross platform n
 * **Smart Clipboard & Media Extraction**: Extracts clipboard image bitmaps into timestamped PNGs (or forwards copied file paths) formatted with each harness's `paste_template`, with configurable Global Scratch vs Project Local `.spog_clips/` storage and TTL cleanup.
 * **Greenfield `Ctrl+N` Handoff**: Creates new project directories and integrates directly with `code-scaffold` (including optional automatic binary download) before handing off cleanly to your chosen coding harness.
 * **Standalone + Cohesive Theme Engine**: Ships all 27 `code-scaffold` RGB themes plus derived multiplexer tokens, and automatically carries over your active `code-scaffold` theme and custom palettes when installed.
+
+![Code SPOG Onboarding](project_details/changelog/v0.1.0/demo_splash.png)
 
 ## Supported Release Targets (5 Target Matrix)
 
@@ -107,6 +111,7 @@ cargo test --all-features
 * `a2a`
 * `a2ui`
 * `braille-animations`
+* `changelog-plus`
 * `github`
 * `mcp-generator`
 * `open-design`
