@@ -1,0 +1,15 @@
+{
+  "label": "MCP Generator",
+  "description": "Assists with creating new custom Model Context Protocol (MCP) servers, clients, and apps using official SDKs and best practices.",
+  "version": "5",
+  "target": ".skills/mcp-generator",
+  "hasSandbox": false,
+  "logo": [
+    "  ███╗   ███╗ ██████╗██████╗   ",
+    "  ████╗ ████║██╔════╝██╔══██╗  ",
+    "  ██╔████╔██║██║     ██████╔╝  ",
+    "  ██║╚██╔╝██║██║     ██╔═══╝   ",
+    "  ██║ ╚═╝ ██║╚██████╗██║       ",
+    "  ╚═╝     ╚═╝ ╚═════╝╚═╝       "
+  ]
+}

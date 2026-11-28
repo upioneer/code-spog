@@ -1,0 +1,697 @@
+use crate::config::{write_atomic, AppConfig, AppPaths};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArgumentPreset {
+    pub name: String,
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FlagKind {
+    Bool,
+    Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FlagOption {
+    pub flag: String,
+    pub label: String,
+    pub kind: FlagKind,
+    #[serde(default)]
+    pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HarnessDef {
+    pub id: String,
+    pub display_name: String,
+    pub cmd: String,
+    #[serde(default)]
+    pub paste_template: String,
+    #[serde(default)]
+    pub is_shell: bool,
+    #[serde(default)]
+    pub recommended_presets: Vec<ArgumentPreset>,
+    #[serde(default)]
+    pub saved_presets: Vec<ArgumentPreset>,
+    #[serde(default)]
+    pub flag_schema: Vec<FlagOption>,
+}
+
+impl HarnessDef {
+    pub fn all_presets(&self) -> Vec<&ArgumentPreset> {
+        let mut out: Vec<&ArgumentPreset> = self.recommended_presets.iter().collect();
+        out.extend(self.saved_presets.iter());
+        out
+    }
+
+    pub fn resolve_preset_args(&self, preset_name: &str) -> Vec<String> {
+        self.all_presets()
+            .into_iter()
+            .find(|p| p.name.eq_ignore_ascii_case(preset_name))
+            .map(|p| p.args.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HarnessRegistry {
+    pub harnesses: Vec<HarnessDef>,
+}
+
+impl Default for HarnessRegistry {
+    fn default() -> Self {
+        Self {
+            harnesses: curated_harnesses(),
+        }
+    }
+}
+
+impl HarnessRegistry {
+    pub fn load_or_create(paths: &AppPaths) -> Result<Self> {
+        if paths.harnesses_file.exists() {
+            let raw = fs::read_to_string(&paths.harnesses_file)
+                .with_context(|| format!("Failed to read {}", paths.harnesses_file.display()))?;
+            let parsed: Self = toml::from_str(&raw)
+                .with_context(|| format!("Failed to parse {}", paths.harnesses_file.display()))?;
+            return Ok(parsed);
+        }
+        let defaults = Self::default();
+        defaults.save(paths)?;
+        Ok(defaults)
+    }
+
+    pub fn save(&self, paths: &AppPaths) -> Result<()> {
+        let raw = toml::to_string_pretty(self)?;
+        write_atomic(&paths.harnesses_file, &raw)
+    }
+
+    pub fn find(&self, id: &str) -> Option<&HarnessDef> {
+        self.harnesses
+            .iter()
+            .find(|h| h.id.eq_ignore_ascii_case(id))
+    }
+}
+
+/// Curated registry informed by `--help` probing of local CLI harnesses.
+pub fn curated_harnesses() -> Vec<HarnessDef> {
+    vec![
+        HarnessDef {
+            id: "opencode".to_string(),
+            display_name: "OpenCode".to_string(),
+            cmd: "opencode".to_string(),
+            paste_template: "@{path}".to_string(),
+            is_shell: false,
+            recommended_presets: vec![
+                ArgumentPreset {
+                    name: "Default".to_string(),
+                    args: vec![],
+                    description: "Launch interactive OpenCode TUI".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Resume Last".to_string(),
+                    args: vec!["--continue".to_string()],
+                    description: "Continue the last session".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Auto Approve".to_string(),
+                    args: vec!["--auto".to_string()],
+                    description: "Auto approve non denied permissions".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Mini Mode".to_string(),
+                    args: vec!["--mini".to_string()],
+                    description: "Start minimal interactive interface".to_string(),
+                },
+            ],
+            saved_presets: vec![],
+            flag_schema: vec![
+                FlagOption {
+                    flag: "--continue".to_string(),
+                    label: "Continue last session".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
+                },
+                FlagOption {
+                    flag: "--auto".to_string(),
+                    label: "Auto approve".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
+                },
+                FlagOption {
+                    flag: "--model".to_string(),
+                    label: "Provider/Model".to_string(),
+                    kind: FlagKind::Value,
+                    default_value: None,
+                },
+                FlagOption {
+                    flag: "--agent".to_string(),
+                    label: "Agent name".to_string(),
+                    kind: FlagKind::Value,
+                    default_value: None,
+                },
+            ],
+        },
+        HarnessDef {
+            id: "agy".to_string(),
+            display_name: "Antigravity (agy)".to_string(),
+            cmd: "agy".to_string(),
+            paste_template: "@{path}".to_string(),
+            is_shell: false,
+            recommended_presets: vec![
+                ArgumentPreset {
+                    name: "Default".to_string(),
+                    args: vec![],
+                    description: "Launch interactive agy session".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Resume Last".to_string(),
+                    args: vec!["--continue".to_string()],
+                    description: "Continue the most recent conversation".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Plan Mode".to_string(),
+                    args: vec!["--mode".to_string(), "plan".to_string()],
+                    description: "Start in planning execution mode".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Auto Mode".to_string(),
+                    args: vec!["--mode".to_string(), "auto".to_string()],
+                    description: "Start in auto execution mode".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Skip Permissions".to_string(),
+                    args: vec!["--dangerously-skip-permissions".to_string()],
+                    description: "Auto approve all tool permission requests".to_string(),
+                },
+            ],
+            saved_presets: vec![],
+            flag_schema: vec![
+                FlagOption {
+                    flag: "--continue".to_string(),
+                    label: "Continue most recent".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
+                },
+                FlagOption {
+                    flag: "--mode".to_string(),
+                    label: "Execution mode".to_string(),
+                    kind: FlagKind::Value,
+                    default_value: Some("plan".to_string()),
+                },
+                FlagOption {
+                    flag: "--model".to_string(),
+                    label: "Model".to_string(),
+                    kind: FlagKind::Value,
+                    default_value: None,
+                },
+                FlagOption {
+                    flag: "--effort".to_string(),
+                    label: "Reasoning effort".to_string(),
+                    kind: FlagKind::Value,
+                    default_value: Some("high".to_string()),
+                },
+            ],
+        },
+        HarnessDef {
+            id: "muse".to_string(),
+            display_name: "Muse".to_string(),
+            cmd: "muse".to_string(),
+            paste_template: "\"{path}\"".to_string(),
+            is_shell: false,
+            recommended_presets: vec![
+                ArgumentPreset {
+                    name: "Default".to_string(),
+                    args: vec![],
+                    description: "Launch interactive Muse TUI".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Resume Last".to_string(),
+                    args: vec!["resume".to_string(), "--last".to_string()],
+                    description: "Resume the previous Muse session".to_string(),
+                },
+                ArgumentPreset {
+                    name: "High Effort".to_string(),
+                    args: vec!["--reasoning-effort".to_string(), "high".to_string()],
+                    description: "Run with high reasoning effort".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Max Effort".to_string(),
+                    args: vec!["--reasoning-effort".to_string(), "max".to_string()],
+                    description: "Run with max reasoning effort".to_string(),
+                },
+            ],
+            saved_presets: vec![],
+            flag_schema: vec![
+                FlagOption {
+                    flag: "--model".to_string(),
+                    label: "Model ID".to_string(),
+                    kind: FlagKind::Value,
+                    default_value: None,
+                },
+                FlagOption {
+                    flag: "--reasoning-effort".to_string(),
+                    label: "Reasoning effort".to_string(),
+                    kind: FlagKind::Value,
+                    default_value: Some("high".to_string()),
+                },
+            ],
+        },
+        HarnessDef {
+            id: "gemini".to_string(),
+            display_name: "Gemini CLI".to_string(),
+            cmd: "gemini".to_string(),
+            paste_template: "@{path}".to_string(),
+            is_shell: false,
+            recommended_presets: vec![
+                ArgumentPreset {
+                    name: "Default".to_string(),
+                    args: vec![],
+                    description: "Launch interactive Gemini CLI".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Resume Last".to_string(),
+                    args: vec!["--resume".to_string(), "latest".to_string()],
+                    description: "Resume latest Gemini session".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Plan Mode".to_string(),
+                    args: vec!["--approval-mode".to_string(), "plan".to_string()],
+                    description: "Read only plan approval mode".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Auto Edit".to_string(),
+                    args: vec!["--approval-mode".to_string(), "auto_edit".to_string()],
+                    description: "Auto approve edit tools".to_string(),
+                },
+                ArgumentPreset {
+                    name: "YOLO".to_string(),
+                    args: vec!["--yolo".to_string()],
+                    description: "Auto approve all actions".to_string(),
+                },
+            ],
+            saved_presets: vec![],
+            flag_schema: vec![
+                FlagOption {
+                    flag: "--approval-mode".to_string(),
+                    label: "Approval mode".to_string(),
+                    kind: FlagKind::Value,
+                    default_value: Some("plan".to_string()),
+                },
+                FlagOption {
+                    flag: "--model".to_string(),
+                    label: "Model".to_string(),
+                    kind: FlagKind::Value,
+                    default_value: None,
+                },
+                FlagOption {
+                    flag: "--yolo".to_string(),
+                    label: "Auto approve all".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
+                },
+            ],
+        },
+        HarnessDef {
+            id: "claude".to_string(),
+            display_name: "Claude Code".to_string(),
+            cmd: "claude".to_string(),
+            paste_template: "@{path}".to_string(),
+            is_shell: false,
+            recommended_presets: vec![
+                ArgumentPreset {
+                    name: "Default".to_string(),
+                    args: vec![],
+                    description: "Launch Claude Code".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Resume Last".to_string(),
+                    args: vec!["--continue".to_string()],
+                    description: "Continue most recent session".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Plan Mode".to_string(),
+                    args: vec!["--permission-mode".to_string(), "plan".to_string()],
+                    description: "Start in plan permission mode".to_string(),
+                },
+            ],
+            saved_presets: vec![],
+            flag_schema: vec![],
+        },
+        HarnessDef {
+            id: "codex".to_string(),
+            display_name: "OpenAI Codex".to_string(),
+            cmd: "codex".to_string(),
+            paste_template: "@{path}".to_string(),
+            is_shell: false,
+            recommended_presets: vec![
+                ArgumentPreset {
+                    name: "Default".to_string(),
+                    args: vec![],
+                    description: "Launch Codex CLI".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Resume Last".to_string(),
+                    args: vec!["resume".to_string(), "--last".to_string()],
+                    description: "Resume most recent session".to_string(),
+                },
+            ],
+            saved_presets: vec![],
+            flag_schema: vec![],
+        },
+        HarnessDef {
+            id: "pwsh".to_string(),
+            display_name: "PowerShell".to_string(),
+            cmd: "pwsh".to_string(),
+            paste_template: "\"{path}\"".to_string(),
+            is_shell: true,
+            recommended_presets: vec![ArgumentPreset {
+                name: "Default".to_string(),
+                args: vec!["-NoLogo".to_string()],
+                description: "PowerShell 7 interactive shell".to_string(),
+            }],
+            saved_presets: vec![],
+            flag_schema: vec![],
+        },
+        HarnessDef {
+            id: "cmd".to_string(),
+            display_name: "Command Prompt".to_string(),
+            cmd: "cmd".to_string(),
+            paste_template: "\"{path}\"".to_string(),
+            is_shell: true,
+            recommended_presets: vec![ArgumentPreset {
+                name: "Default".to_string(),
+                args: vec![],
+                description: "Windows Command Prompt".to_string(),
+            }],
+            saved_presets: vec![],
+            flag_schema: vec![],
+        },
+        HarnessDef {
+            id: "bash".to_string(),
+            display_name: "Bash Shell".to_string(),
+            cmd: "bash".to_string(),
+            paste_template: "\"{path}\"".to_string(),
+            is_shell: true,
+            recommended_presets: vec![ArgumentPreset {
+                name: "Default".to_string(),
+                args: vec![],
+                description: "POSIX Bash shell".to_string(),
+            }],
+            saved_presets: vec![],
+            flag_schema: vec![],
+        },
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCommand {
+    pub program: PathBuf,
+    pub prefix_args: Vec<String>,
+    pub resolved_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstalledHarness {
+    pub def: HarnessDef,
+    pub resolved: ResolvedCommand,
+}
+
+/// Resolves an executable or Windows shim (`.exe`, `.cmd`, `.bat`, `.ps1`) on `PATH`.
+pub fn resolve_executable(cmd: &str) -> Option<ResolvedCommand> {
+    let path_var = env::var_os("PATH").unwrap_or_default();
+    let search_dirs: Vec<PathBuf> = env::split_paths(&path_var).collect();
+    resolve_executable_in_dirs(cmd, &search_dirs)
+}
+
+pub fn resolve_executable_in_dirs(cmd: &str, search_dirs: &[PathBuf]) -> Option<ResolvedCommand> {
+    let candidate = Path::new(cmd);
+    if candidate.is_absolute() || cmd.contains('/') || cmd.contains('\\') {
+        if candidate.is_file() {
+            return Some(wrap_resolved_path(candidate.to_path_buf(), search_dirs));
+        }
+        return None;
+    }
+
+    #[cfg(windows)]
+    {
+        // Prefer native `.exe`, then `.cmd`/`.bat`, then `.ps1` shims.
+        let has_ext = candidate.extension().is_some();
+        let exts: &[&str] = if has_ext {
+            &[""]
+        } else {
+            &[".exe", ".cmd", ".bat", ".ps1", ""]
+        };
+
+        for ext in exts {
+            let file_name = if ext.is_empty() {
+                cmd.to_string()
+            } else {
+                format!("{}{}", cmd, ext)
+            };
+            for dir in search_dirs {
+                let full = dir.join(&file_name);
+                if full.is_file() {
+                    return Some(wrap_resolved_path(full, search_dirs));
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(windows))]
+    {
+        for dir in search_dirs {
+            let full = dir.join(cmd);
+            if full.is_file() && is_executable_unix(&full) {
+                return Some(wrap_resolved_path(full, search_dirs));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn is_executable_unix(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn wrap_resolved_path(path: PathBuf, search_dirs: &[PathBuf]) -> ResolvedCommand {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match ext.as_str() {
+        "cmd" | "bat" => ResolvedCommand {
+            program: PathBuf::from("cmd.exe"),
+            prefix_args: vec!["/C".to_string(), path.to_string_lossy().to_string()],
+            resolved_path: path,
+        },
+        "ps1" => {
+            let shell = find_simple_in_dirs("pwsh.exe", search_dirs)
+                .or_else(|| find_simple_in_dirs("pwsh", search_dirs))
+                .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+            ResolvedCommand {
+                program: shell,
+                prefix_args: vec![
+                    "-NoLogo".to_string(),
+                    "-NoProfile".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
+                    "-File".to_string(),
+                    path.to_string_lossy().to_string(),
+                ],
+                resolved_path: path,
+            }
+        }
+        _ => ResolvedCommand {
+            program: path.clone(),
+            prefix_args: Vec::new(),
+            resolved_path: path,
+        },
+    }
+}
+
+fn find_simple_in_dirs(name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in search_dirs {
+        let p = dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Tier 1 gate: returns only harnesses whose executable resolves on this host.
+pub fn probe_installed_harnesses(registry: &HarnessRegistry) -> Vec<InstalledHarness> {
+    let mut installed = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for def in &registry.harnesses {
+        if seen_ids.contains(&def.id) {
+            continue;
+        }
+        if let Some(resolved) = resolve_executable(&def.cmd) {
+            seen_ids.insert(def.id.clone());
+            installed.push(InstalledHarness {
+                def: def.clone(),
+                resolved,
+            });
+        }
+    }
+    installed
+}
+
+/// Four-tier harness resolution waterfall:
+/// 1. Installed binary gate (input `installed` slice)
+/// 2. Per-project memory in `config`
+/// 3. Global default harness in `config`
+/// 4. First available installed non-shell harness (or any installed shell)
+pub fn resolve_default_harness_for_project<'a>(
+    project_dir: &Path,
+    config: &AppConfig,
+    installed: &'a [InstalledHarness],
+) -> Option<(&'a InstalledHarness, String, Vec<String>)> {
+    if installed.is_empty() {
+        return None;
+    }
+
+    // Tier 2: Per-project memory (must still pass Tier 1 installed gate).
+    if let Some(mem) = config.get_project_harness(project_dir) {
+        if let Some(h) = installed
+            .iter()
+            .find(|item| item.def.id.eq_ignore_ascii_case(&mem.harness_id))
+        {
+            let preset = if mem.preset_name.is_empty() {
+                "Default".to_string()
+            } else {
+                mem.preset_name.clone()
+            };
+            return Some((h, preset, mem.extra_args.clone()));
+        }
+    }
+
+    // Tier 3: Global default harness.
+    if let Some(default_id) = &config.default_harness {
+        if let Some(h) = installed
+            .iter()
+            .find(|item| item.def.id.eq_ignore_ascii_case(default_id))
+        {
+            return Some((h, "Default".to_string(), Vec::new()));
+        }
+    }
+
+    // Tier 4: Prefer first installed coding harness over fallback raw shells.
+    let chosen = installed
+        .iter()
+        .find(|h| !h.def.is_shell)
+        .unwrap_or(&installed[0]);
+    Some((chosen, "Default".to_string(), Vec::new()))
+}
+
+pub fn format_paste_path(harness: Option<&HarnessDef>, path: &Path) -> String {
+    let path_str = path.to_string_lossy();
+    let template = harness
+        .map(|h| h.paste_template.as_str())
+        .filter(|t| !t.is_empty())
+        .unwrap_or("\"{path}\"");
+    template.replace("{path}", &path_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_windows_shim_resolution_priority_and_wrapping() {
+        let dir = tempdir().unwrap();
+        let ps1 = dir.path().join("opencode.ps1");
+        let cmd = dir.path().join("opencode.cmd");
+        let exe = dir.path().join("agy.exe");
+        let pwsh = dir.path().join("pwsh.exe");
+        fs::write(&ps1, "Write-Host hi").unwrap();
+        fs::write(&cmd, "@echo off").unwrap();
+        fs::write(&exe, "MZ").unwrap();
+        fs::write(&pwsh, "MZ").unwrap();
+
+        let dirs = vec![dir.path().to_path_buf()];
+
+        #[cfg(windows)]
+        {
+            let resolved_oc = resolve_executable_in_dirs("opencode", &dirs).unwrap();
+            assert_eq!(resolved_oc.program, PathBuf::from("cmd.exe"));
+            assert_eq!(resolved_oc.prefix_args[0], "/C");
+            assert!(resolved_oc.resolved_path.ends_with("opencode.cmd"));
+
+            let resolved_agy = resolve_executable_in_dirs("agy", &dirs).unwrap();
+            assert_eq!(resolved_agy.program, exe);
+            assert!(resolved_agy.prefix_args.is_empty());
+
+            fs::write(dir.path().join("onlyps.ps1"), "Write-Host ps1").unwrap();
+            let resolved_ps = resolve_executable_in_dirs("onlyps", &dirs).unwrap();
+            assert_eq!(resolved_ps.program, pwsh);
+            assert!(resolved_ps.prefix_args.contains(&"-File".to_string()));
+        }
+
+        #[cfg(not(windows))]
+        {
+            assert!(resolve_executable_in_dirs("nonexistent_bin_xyz", &dirs).is_none());
+        }
+    }
+
+    #[test]
+    fn test_four_tier_waterfall_and_paste_template() {
+        let registry = HarnessRegistry::default();
+        let installed = vec![
+            InstalledHarness {
+                def: registry.find("opencode").unwrap().clone(),
+                resolved: ResolvedCommand {
+                    program: PathBuf::from("opencode"),
+                    prefix_args: vec![],
+                    resolved_path: PathBuf::from("opencode"),
+                },
+            },
+            InstalledHarness {
+                def: registry.find("agy").unwrap().clone(),
+                resolved: ResolvedCommand {
+                    program: PathBuf::from("agy"),
+                    prefix_args: vec![],
+                    resolved_path: PathBuf::from("agy"),
+                },
+            },
+        ];
+
+        let mut cfg = AppConfig {
+            default_harness: Some("opencode".to_string()),
+            ..Default::default()
+        };
+        let proj = Path::new("C:/dev/Projects/app");
+        let (h, preset, _) = resolve_default_harness_for_project(proj, &cfg, &installed).unwrap();
+        assert_eq!(h.def.id, "opencode");
+        assert_eq!(preset, "Default");
+
+        cfg.remember_project_harness(proj, "agy", "Plan Mode", vec!["--extra".to_string()]);
+        let (h2, preset2, extra2) =
+            resolve_default_harness_for_project(proj, &cfg, &installed).unwrap();
+        assert_eq!(h2.def.id, "agy");
+        assert_eq!(preset2, "Plan Mode");
+        assert_eq!(extra2, vec!["--extra".to_string()]);
+
+        let formatted = format_paste_path(Some(&h2.def), Path::new("C:/clips/a.png"));
+        assert_eq!(formatted, "@C:/clips/a.png");
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "label": "Privacy Policy Generator",
+  "description": "Generates a customizable privacy policy tailored to the project (website/app) with optional Google Analytics integration.",
+  "version": "7",
+  "target": ".skills/privacy-policy",
+  "hasSandbox": false,
+  "logo": [
+    "  ██████╗ ██████╗ ██╗██╗   ██╗ █████╗  ██████╗██╗   ██╗  ",
+    "  ██╔══██╗██╔══██╗██║██║   ██║██╔══██╗██╔════╝╚██╗ ██╔╝  ",
+    "  ██████╔╝██████╔╝██║██║   ██║███████║██║      ╚████╔╝   ",
+    "  ██╔═══╝ ██╔══██╗██║╚██╗ ██╔╝██╔══██║██║       ╚██╔╝    ",
+    "  ██║     ██║  ██║██║ ╚████╔╝ ██║  ██║╚██████╗   ██║     ",
+    "  ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═══╝  ╚═╝  ╚═╝ ╚═════╝   ╚═╝     "
+  ]
+}

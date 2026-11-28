@@ -1,0 +1,38 @@
+{
+  "$schema": "https://code-scaffold.com/schemas/v1/skill-manifest.json",
+  "specification": "https://code-scaffold.com/spec/v1",
+  "name": "code_scaffold_seo_geo_aeo_auditor_skill",
+  "version": "6",
+  "description": "Unified model-agnostic Search Engine, Generative Engine, and Answer Engine Optimization auditor to analyze traditional visibility, Core Web Vitals (LCP/INP/CLS), modern Schema.org validation, passage citability, E-E-A-T signals, and snippet answers.",
+  "entryPoint": "./SKILL.md",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "requiredPermissions": [
+    "fs:read",
+    "fs:write",
+    "net:connect"
+  ],
+  "category": "Web Automation & Scraping",
+  "keywords": [
+    "seo-geo-aeo-auditor",
+    "seo",
+    "geo",
+    "aeo",
+    "schema-org",
+    "json-ld",
+    "generative-engine",
+    "answer-engine",
+    "mobile-viewport",
+    "core-web-vitals",
+    "inp",
+    "lcp",
+    "cls",
+    "passage-citability",
+    "eeat",
+    "llms-txt",
+    "agentic-browsing"
+  ],
+  "hasSandbox": false,
+  "integrity": "cs:sha256:2e9187cc0a882eedfa92683d1e00cdbad12ebd1f71051ac5d987496d9a181a90"
+}

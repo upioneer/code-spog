@@ -1,0 +1,15 @@
+{
+  "label": "Trackio ML Tracking",
+  "description": "Integration with Trackio for ML experiment tracking, dashboard deployments, and Hugging Face Spaces sync.",
+  "version": "4",
+  "target": ".skills/trackio",
+  "hasSandbox": false,
+  "logo": [
+    "  ████████╗██████╗  █████╗  ██████╗██╗  ██╗██╗ ██████╗   ",
+    "  ╚══██╔══╝██╔══██╗██╔══██╗██╔════╝██║ ██╔╝██║██╔═══██╗  ",
+    "     ██║   ██████╔╝███████║██║     █████╔╝ ██║██║   ██║  ",
+    "     ██║   ██╔══██╗██╔══██║██║     ██╔═██╗ ██║██║   ██║  ",
+    "     ██║   ██║  ██║██║  ██║╚██████╗██║  ██╗██║╚██████╔╝  ",
+    "     ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝╚═╝ ╚═════╝   "
+  ]
+}

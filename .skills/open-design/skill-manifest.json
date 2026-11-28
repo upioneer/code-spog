@@ -1,0 +1,36 @@
+{
+  "$schema": "https://code-scaffold.com/schemas/v1/skill-manifest.json",
+  "specification": "https://code-scaffold.com/spec/v1",
+  "name": "code_scaffold_open_design_skill",
+  "version": "4",
+  "description": "Create production-grade UI design prototypes using the open-source Open Design system",
+  "entryPoint": "./SKILL.md",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "requiredPermissions": [
+    "fs:read",
+    "fs:write",
+    "net:connect"
+  ],
+  "category": "Frontend & UI Design",
+  "keywords": [
+    "open-design",
+    "design-system",
+    "figma-tokens",
+    "tailwind-tokens",
+    "component-library",
+    "ui-ux",
+    "ui-prototyping",
+    "design-tokens",
+    "design-handoff",
+    "prototype-generation",
+    "brand-systems",
+    "component-prototypes",
+    "design-to-code",
+    "ui-mockups",
+    "wireframes"
+  ],
+  "hasSandbox": false,
+  "integrity": "cs:sha256:55981eb0afc0cecb36803213635e07485b48eec5066670fa7af06956f7812753"
+}

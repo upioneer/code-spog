@@ -1,0 +1,37 @@
+{
+  "$schema": "https://code-scaffold.com/schemas/v1/skill-manifest.json",
+  "specification": "https://code-scaffold.com/spec/v1",
+  "name": "a2ui",
+  "version": "2",
+  "description": "Agent-to-User Interface (A2UI) protocol implementation and client renderer scaffolding.",
+  "entryPoint": "./SKILL.md",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "requiredPermissions": [
+    "fs:read",
+    "fs:write"
+  ],
+  "category": "Frontend & UI Design",
+  "keywords": [
+    "a2ui",
+    "declarative-ui",
+    "json-to-ui",
+    "agent-ui",
+    "adaptive-cards",
+    "dynamic-forms",
+    "design-system",
+    "agent-to-user-interface",
+    "generative-ui",
+    "ui-protocol",
+    "json-ui-schema",
+    "component-catalog",
+    "streaming-ui",
+    "server-driven-ui",
+    "client-renderer",
+    "react-renderer",
+    "adaptive-interface"
+  ],
+  "hasSandbox": false,
+  "integrity": "cs:sha256:90b4f49e1e84dec5094e30bab46ece8b5a15042d97afcee471273105c13922f4"
+}

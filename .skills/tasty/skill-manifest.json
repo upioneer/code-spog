@@ -1,0 +1,35 @@
+{
+  "$schema": "https://code-scaffold.com/schemas/v1/skill-manifest.json",
+  "specification": "https://code-scaffold.com/spec/v1",
+  "name": "tasty",
+  "version": "6",
+  "description": "Code Scaffold's bespoke anti-slop frontend styling engine for premium landing pages and portfolios.",
+  "entryPoint": "./SKILL.md",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "requiredPermissions": [
+    "fs:read",
+    "fs:write"
+  ],
+  "category": "Frontend & UI Design",
+  "keywords": [
+    "tasty",
+    "anti-slop",
+    "design-tokens",
+    "landing-page",
+    "typography",
+    "micro-animations",
+    "curated-ui",
+    "frontend-styling",
+    "premium-landing-pages",
+    "portfolio-design",
+    "visual-polish",
+    "anti-generic-ui",
+    "css-architecture",
+    "typography-system",
+    "brand-aesthetics"
+  ],
+  "hasSandbox": false,
+  "integrity": "cs:sha256:0aa8361b3ffeed552c294ddbba4bc98cfb3f87d1bbaef70e9cff37bec20d3221"
+}

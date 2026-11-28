@@ -1,0 +1,36 @@
+{
+  "$schema": "https://code-scaffold.com/schemas/v1/skill-manifest.json",
+  "specification": "https://code-scaffold.com/spec/v1",
+  "name": "code_scaffold_trackio_skill",
+  "version": "4",
+  "description": "Integration with Trackio for ML experiment tracking, dashboard deployments, and Hugging Face Spaces sync.",
+  "entryPoint": "./SKILL.md",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "requiredPermissions": [
+    "fs:read",
+    "fs:write",
+    "net:connect"
+  ],
+  "category": "Data, Databases & Storage",
+  "keywords": [
+    "trackio",
+    "ml-experiment-tracking",
+    "hyperparameters",
+    "metrics-logging",
+    "huggingface-spaces",
+    "experiment-tracking",
+    "ml-dashboards",
+    "run-logging",
+    "model-metrics",
+    "spaces-deployment",
+    "python-tracking",
+    "local-first",
+    "experiment-comparison",
+    "mlops",
+    "hugging-face"
+  ],
+  "hasSandbox": false,
+  "integrity": "cs:sha256:b4fc2d0b94f63f4037d70dec86fa084954efb93701d59a5801c3673b2ec1a25e"
+}

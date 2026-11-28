@@ -1,0 +1,36 @@
+{
+  "$schema": "https://code-scaffold.com/schemas/v1/skill-manifest.json",
+  "specification": "https://code-scaffold.com/spec/v1",
+  "name": "code_scaffold_website_deploy_linux_skill",
+  "version": "8",
+  "description": "Enterprise Linux Deployment Agent for deploying static sites and SPAs to Nginx locally or remotely via PuTTY CLI (plink/pscp) or SSH, featuring upfront architectural prompting, automatic .env setups, reference scripts, and non-destructive folder structures",
+  "entryPoint": "./SKILL.md",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "requiredPermissions": [
+    "fs:read",
+    "fs:write",
+    "net:connect"
+  ],
+  "category": "DevOps & Infrastructure",
+  "keywords": [
+    "website-deploy-linux",
+    "nginx-deploy",
+    "putty-plink-pscp",
+    "ssh-deployment",
+    "static-hosting",
+    "spa-deploy",
+    "nginx-config",
+    "ssh-key-deploy",
+    "static-site-deploy",
+    "spa-hosting",
+    "server-deployment",
+    "lets-encrypt",
+    "remote-deployment",
+    "linux-hosting",
+    "rollback-safe-deploy"
+  ],
+  "hasSandbox": false,
+  "integrity": "cs:sha256:0ba5259e3d9b3d7f1d331db75f131aa1ce4ebdfd16765fc8be7cdc11ab8b16d0"
+}

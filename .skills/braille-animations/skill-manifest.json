@@ -1,0 +1,37 @@
+{
+  "$schema": "https://code-scaffold.com/schemas/v1/skill-manifest.json",
+  "specification": "https://code-scaffold.com/spec/v1",
+  "name": "code_scaffold_braille_animations_skill",
+  "version": "5",
+  "description": "Create and manage unicode braille animations and spinners for CLIs and web apps.",
+  "entryPoint": "./SKILL.md",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "requiredPermissions": [
+    "fs:read",
+    "fs:write",
+    "net:connect"
+  ],
+  "category": "Animation & Graphics",
+  "keywords": [
+    "braille-animations",
+    "braille-art",
+    "terminal-animations",
+    "ascii-art",
+    "cli-spinners",
+    "text-fx",
+    "tui",
+    "unicode-spinners",
+    "braille-spinners",
+    "loading-indicators",
+    "terminal-loaders",
+    "cli-progress",
+    "ansi-animation",
+    "node-cli",
+    "react-spinner",
+    "animation-frames"
+  ],
+  "hasSandbox": true,
+  "integrity": "cs:sha256:2c49ae69943818816bfbc6ebcfcea5544bcb457b974eb8acb7527f5a527500d9"
+}

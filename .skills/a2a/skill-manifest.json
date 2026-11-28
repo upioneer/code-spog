@@ -1,0 +1,52 @@
+{
+  "$schema": "https://code-scaffold.com/schemas/v1/skill-manifest.json",
+  "specification": "https://code-scaffold.com/spec/v1",
+  "name": "code_scaffold_a2a_skill",
+  "version": "2",
+  "description": "Scaffolds Agent2Agent (A2A) protocol servers, clients, and multi agent meshes using official SDKs. Covers agent cards, task lifecycle, streaming, and push notifications.",
+  "entryPoint": "./SKILL.md",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "requiredPermissions": [
+    "fs:read",
+    "fs:write",
+    "net:connect",
+    "sys:exec"
+  ],
+  "category": "AI, MCP & Developer Tools",
+  "keywords": [
+    "a2a",
+    "agent2agent",
+    "agent-to-agent",
+    "agent-card",
+    "agent-discovery",
+    "multi-agent",
+    "agent-interop",
+    "agent-collaboration",
+    "task-lifecycle",
+    "opaque-agents",
+    "agent-handoff",
+    "task-delegation",
+    "long-running-tasks",
+    "json-rpc",
+    "http-json-rest",
+    "grpc-protobuf",
+    "server-sent-events",
+    "push-notifications",
+    "python-sdk",
+    "typescript-sdk",
+    "go-sdk",
+    "java-sdk",
+    "dotnet-sdk",
+    "rust-sdk",
+    "a2a-cli",
+    "conformance-tck",
+    "scaffold-a2a-server",
+    "scaffold-a2a-client",
+    "stream-task",
+    "mcp-synergy"
+  ],
+  "hasSandbox": false,
+  "integrity": "cs:sha256:41e061fb704b45c427741346005461d8744bf320bdc13516eea7ce8fce4a15dc"
+}
