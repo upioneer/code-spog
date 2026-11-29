@@ -133,6 +133,9 @@ pub struct ProjectHarnessMemory {
     pub extra_args: Vec<String>,
 }
 
+pub const DEFAULT_MAX_COCKPIT_RECENTS: usize = 5;
+pub const MAX_STORED_RECENTS: usize = 20;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -140,6 +143,7 @@ pub struct AppConfig {
     pub parent_folders: Vec<PathBuf>,
     pub pinned_paths: Vec<PathBuf>,
     pub recent_projects: Vec<PathBuf>,
+    pub max_cockpit_recents: usize,
     pub default_harness: Option<String>,
     pub keymap_preset: KeymapPreset,
     pub keybind_overrides: HashMap<String, String>,
@@ -152,6 +156,7 @@ pub struct AppConfig {
     pub prompt_install_code_scaffold: bool,
     pub show_bottom_bar: bool,
     pub sidebar_open: bool,
+    pub reviewed_guide_topics: Vec<String>,
     pub project_memory: HashMap<String, ProjectHarnessMemory>,
 }
 
@@ -162,6 +167,7 @@ impl Default for AppConfig {
             parent_folders: Vec::new(),
             pinned_paths: Vec::new(),
             recent_projects: Vec::new(),
+            max_cockpit_recents: DEFAULT_MAX_COCKPIT_RECENTS,
             default_harness: None,
             keymap_preset: KeymapPreset::Prefix,
             keybind_overrides: HashMap::new(),
@@ -174,6 +180,7 @@ impl Default for AppConfig {
             prompt_install_code_scaffold: true,
             show_bottom_bar: true,
             sidebar_open: true,
+            reviewed_guide_topics: Vec::new(),
             project_memory: HashMap::new(),
         }
     }
@@ -197,10 +204,106 @@ impl AppConfig {
     }
 
     pub fn record_recent_project(&mut self, dir: &Path) {
+        let key = normalize_project_key(dir);
         let normalized = dir.to_path_buf();
-        self.recent_projects.retain(|p| p != &normalized);
+        self.recent_projects
+            .retain(|p| !normalize_project_key(p).eq_ignore_ascii_case(&key));
         self.recent_projects.insert(0, normalized);
-        self.recent_projects.truncate(20);
+        self.recent_projects.truncate(MAX_STORED_RECENTS);
+    }
+
+    /// Removes `dir` from `recent_projects` without touching files on disk.
+    pub fn remove_recent_project(&mut self, dir: &Path) -> bool {
+        let key = normalize_project_key(dir);
+        let before = self.recent_projects.len();
+        self.recent_projects
+            .retain(|p| !normalize_project_key(p).eq_ignore_ascii_case(&key));
+        self.recent_projects.len() < before
+    }
+
+    /// Clears all entries from `recent_projects` and returns the removed count.
+    pub fn clear_recent_projects(&mut self) -> usize {
+        let count = self.recent_projects.len();
+        self.recent_projects.clear();
+        count
+    }
+
+    pub fn add_parent_folder(&mut self, dir: &Path) -> bool {
+        let key = normalize_project_key(dir);
+        if self
+            .parent_folders
+            .iter()
+            .any(|p| normalize_project_key(p).eq_ignore_ascii_case(&key))
+        {
+            return false;
+        }
+        self.parent_folders.push(dir.to_path_buf());
+        true
+    }
+
+    pub fn add_pinned_path(&mut self, dir: &Path) -> bool {
+        let key = normalize_project_key(dir);
+        if self
+            .pinned_paths
+            .iter()
+            .any(|p| normalize_project_key(p).eq_ignore_ascii_case(&key))
+        {
+            return false;
+        }
+        self.pinned_paths.push(dir.to_path_buf());
+        true
+    }
+
+    /// Toggles `dir` in `pinned_paths`. Returns `true` if now pinned, `false` if unpinned.
+    pub fn toggle_pinned_path(&mut self, dir: &Path) -> bool {
+        let key = normalize_project_key(dir);
+        let before = self.pinned_paths.len();
+        self.pinned_paths
+            .retain(|p| !normalize_project_key(p).eq_ignore_ascii_case(&key));
+        if self.pinned_paths.len() < before {
+            false
+        } else {
+            self.pinned_paths.push(dir.to_path_buf());
+            true
+        }
+    }
+
+    pub fn is_guide_topic_reviewed(&self, topic_id: &str) -> bool {
+        self.reviewed_guide_topics
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(topic_id))
+    }
+
+    pub fn mark_guide_topic_reviewed(&mut self, topic_id: &str) -> bool {
+        if self.is_guide_topic_reviewed(topic_id) {
+            return false;
+        }
+        self.reviewed_guide_topics.push(topic_id.to_string());
+        true
+    }
+
+    pub fn toggle_guide_topic_reviewed(&mut self, topic_id: &str) -> bool {
+        let before = self.reviewed_guide_topics.len();
+        self.reviewed_guide_topics
+            .retain(|id| !id.eq_ignore_ascii_case(topic_id));
+        if self.reviewed_guide_topics.len() < before {
+            false
+        } else {
+            self.reviewed_guide_topics.push(topic_id.to_string());
+            true
+        }
+    }
+
+    /// Removes missing directories from `0 => parent_folders`, `1 => pinned_paths`, `2 => recent_projects`.
+    pub fn prune_missing_in_section(&mut self, section: usize) -> usize {
+        let list = match section {
+            0 => &mut self.parent_folders,
+            1 => &mut self.pinned_paths,
+            _ => &mut self.recent_projects,
+        };
+        let before = list.len();
+        list.retain(|p| p.is_dir());
+        before.saturating_sub(list.len())
     }
 
     pub fn remember_project_harness(
@@ -260,5 +363,38 @@ mod tests {
         let loaded = AppConfig::load(&paths).unwrap();
         assert_eq!(loaded, cfg);
         assert!(!paths.config_dir.join(".config.toml.tmp").exists());
+    }
+
+    #[test]
+    fn test_wd_helpers_dedup_pin_toggle_and_prune() {
+        let tmp = tempdir().unwrap();
+        let real_a = tmp.path().join("alpha");
+        let real_b = tmp.path().join("beta");
+        let missing_a = tmp.path().join("ghost");
+        fs::create_dir_all(&real_a).unwrap();
+        fs::create_dir_all(&real_b).unwrap();
+
+        let mut cfg = AppConfig::default();
+        assert!(cfg.add_parent_folder(tmp.path()));
+        assert!(!cfg.add_parent_folder(tmp.path()));
+        assert_eq!(cfg.parent_folders.len(), 1);
+
+        assert!(cfg.toggle_pinned_path(&real_a));
+        assert!(cfg.add_pinned_path(&missing_a));
+        assert!(!cfg.add_pinned_path(&real_a));
+        assert_eq!(cfg.pinned_paths.len(), 2);
+
+        assert!(!cfg.toggle_pinned_path(&real_a));
+        assert_eq!(cfg.pinned_paths.len(), 1);
+
+        cfg.record_recent_project(&real_b);
+        cfg.record_recent_project(&missing_a);
+        cfg.record_recent_project(&PathBuf::from(format!("{}/", real_b.display())));
+        assert_eq!(cfg.recent_projects.len(), 2);
+
+        assert_eq!(cfg.prune_missing_in_section(1), 1);
+        assert!(cfg.pinned_paths.is_empty());
+        assert_eq!(cfg.prune_missing_in_section(2), 1);
+        assert_eq!(cfg.recent_projects.len(), 1);
     }
 }

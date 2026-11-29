@@ -6,6 +6,8 @@ use std::collections::HashMap;
 pub enum Action {
     SplitVertical,
     SplitHorizontal,
+    ResizePaneGrow,
+    ResizePaneShrink,
     ClosePane,
     FocusNextPane,
     FocusPrevPane,
@@ -32,6 +34,8 @@ impl Action {
         match name.trim().to_ascii_lowercase().as_str() {
             "split_vertical" => Some(Self::SplitVertical),
             "split_horizontal" => Some(Self::SplitHorizontal),
+            "resize_pane_grow" => Some(Self::ResizePaneGrow),
+            "resize_pane_shrink" => Some(Self::ResizePaneShrink),
             "close_pane" => Some(Self::ClosePane),
             "focus_next_pane" => Some(Self::FocusNextPane),
             "focus_prev_pane" => Some(Self::FocusPrevPane),
@@ -177,9 +181,17 @@ impl KeybindEngine {
 
         if alt && !ctrl {
             match key.code {
+                KeyCode::Char('|') => return KeyInputOutcome::Action(Action::SplitVertical),
                 KeyCode::Char('\\') => return KeyInputOutcome::Action(Action::SplitVertical),
                 KeyCode::Char('-') | KeyCode::Char('_') => {
                     return KeyInputOutcome::Action(Action::SplitHorizontal)
+                }
+                KeyCode::Char(']')
+                | KeyCode::Char('>')
+                | KeyCode::Char('+')
+                | KeyCode::Char('=') => return KeyInputOutcome::Action(Action::ResizePaneGrow),
+                KeyCode::Char('[') | KeyCode::Char('<') => {
+                    return KeyInputOutcome::Action(Action::ResizePaneShrink)
                 }
                 KeyCode::Char(c @ '1'..='9') => {
                     let idx = (c as usize) - ('1' as usize);
@@ -246,6 +258,10 @@ fn default_prefix_action(key: KeyEvent) -> Option<Action> {
     match key.code {
         KeyCode::Char('|') | KeyCode::Char('\\') => Some(Action::SplitVertical),
         KeyCode::Char('_') | KeyCode::Char('-') => Some(Action::SplitHorizontal),
+        KeyCode::Char(']') | KeyCode::Char('>') | KeyCode::Char('+') | KeyCode::Char('=') => {
+            Some(Action::ResizePaneGrow)
+        }
+        KeyCode::Char('[') | KeyCode::Char('<') => Some(Action::ResizePaneShrink),
         KeyCode::Char(c @ '1'..='9') => Some(Action::JumpTab((c as usize) - ('1' as usize))),
         KeyCode::Tab | KeyCode::Char('o') => Some(Action::FocusNextPane),
         KeyCode::BackTab => Some(Action::FocusPrevPane),
@@ -351,6 +367,69 @@ mod tests {
         assert_eq!(
             engine.process_workspace_key(custom),
             KeyInputOutcome::Action(Action::OpenCockpit)
+        );
+    }
+
+    #[test]
+    fn test_resize_pane_keybinds_prefix_and_direct_chords() {
+        let mut prefix = KeybindEngine::new(KeymapPreset::Prefix, &HashMap::new());
+        let leader = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL);
+
+        for (code, mods) in [
+            (KeyCode::Char(']'), KeyModifiers::NONE),
+            (KeyCode::Char('+'), KeyModifiers::SHIFT),
+            (KeyCode::Char('='), KeyModifiers::NONE),
+        ] {
+            assert_eq!(
+                prefix.process_workspace_key(leader),
+                KeyInputOutcome::PrefixArmed
+            );
+            assert_eq!(
+                prefix.process_workspace_key(KeyEvent::new(code, mods)),
+                KeyInputOutcome::Action(Action::ResizePaneGrow)
+            );
+        }
+
+        for (code, mods) in [
+            (KeyCode::Char('['), KeyModifiers::NONE),
+            (KeyCode::Char('<'), KeyModifiers::SHIFT),
+        ] {
+            assert_eq!(
+                prefix.process_workspace_key(leader),
+                KeyInputOutcome::PrefixArmed
+            );
+            assert_eq!(
+                prefix.process_workspace_key(KeyEvent::new(code, mods)),
+                KeyInputOutcome::Action(Action::ResizePaneShrink)
+            );
+        }
+
+        // '-' remains bound to SplitHorizontal
+        assert_eq!(
+            prefix.process_workspace_key(leader),
+            KeyInputOutcome::PrefixArmed
+        );
+        assert_eq!(
+            prefix.process_workspace_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE)),
+            KeyInputOutcome::Action(Action::SplitHorizontal)
+        );
+
+        let mut dc = KeybindEngine::new(KeymapPreset::DirectChords, &HashMap::new());
+        assert_eq!(
+            dc.process_workspace_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT)),
+            KeyInputOutcome::Action(Action::ResizePaneGrow)
+        );
+        assert_eq!(
+            dc.process_workspace_key(KeyEvent::new(KeyCode::Char('='), KeyModifiers::ALT)),
+            KeyInputOutcome::Action(Action::ResizePaneGrow)
+        );
+        assert_eq!(
+            dc.process_workspace_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::ALT)),
+            KeyInputOutcome::Action(Action::ResizePaneShrink)
+        );
+        assert_eq!(
+            dc.process_workspace_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::ALT)),
+            KeyInputOutcome::Action(Action::SplitHorizontal)
         );
     }
 }

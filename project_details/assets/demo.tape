@@ -47,19 +47,27 @@ Enter
 Sleep 2500ms
 Screenshot demo_splash.png
 
-# Advance through the 4-step Onboarding wizard into Launch Cockpit
+# Advance through Steps 1-5 of Onboarding into Step 6 (Quick Guide)
+Enter
+Sleep 600ms
+Enter
+Sleep 600ms
+Enter
+Sleep 600ms
+Enter
+Sleep 600ms
 Enter
 Sleep 800ms
-Enter
-Sleep 800ms
-Enter
-Sleep 800ms
-Enter
+
+# Toggle first Quick Guide topic [x], then press L to enter Launch Cockpit
+Space
+Sleep 600ms
+Type "l"
 Sleep 1200ms
 
 # Select demo-api and switch Layout Recipe to Agent + Utility (70/30)
 Down
-Sleep 800ms
+Sleep 600ms
 Type "l"
 Sleep 500ms
 Type "l"
@@ -69,7 +77,7 @@ Screenshot demo_main.png
 # Launch workspace with 70/30 split panes and default-open Unified Sidebar
 Enter
 Sleep 2500ms
-Type `echo "Code SPOG v0.1.0 Ready"`
+Type `echo "Code SPOG v0.2.0 Ready"`
 Enter
 Sleep 1500ms
 Screenshot demo_final.png

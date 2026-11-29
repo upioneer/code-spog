@@ -1,32 +1,50 @@
 use crate::clipboard::{
     extract_clipboard_for_harness, run_clipboard_cleanup, CleanupTrigger, SmartPasteResult,
 };
-use crate::config::{AppConfig, AppPaths, ClipboardStorageMode, KeymapPreset};
-use crate::discovery::{discover_projects, filter_projects, missing_parent_folders, ProjectEntry};
+use crate::config::{
+    normalize_project_key, AppConfig, AppPaths, ClipboardStorageMode, KeymapPreset,
+    MAX_STORED_RECENTS,
+};
+use crate::discovery::{
+    discover_projects, filter_projects, missing_parent_folders, ProjectEntry, ProjectGroup,
+};
 use crate::harness::{
-    probe_installed_harnesses, resolve_default_harness_for_project, HarnessRegistry,
-    InstalledHarness,
+    probe_installed_harnesses, resolve_default_harness_for_project, ArgumentPreset, FlagKind,
+    HarnessRegistry, InstalledHarness,
 };
 use crate::keybind::{Action, KeyInputOutcome, KeybindEngine};
+use crate::path_env::{add_dir_to_user_path, detect_current_exe_path_status, unix_install_command};
 use crate::scaffold::{
     detect_code_scaffold, download_latest_code_scaffold, HandoffTracker, PendingHandoff,
 };
 use crate::session::{PtyEvent, SessionPool, SessionSpawnSpec};
 use crate::theme::{ResolvedTheme, Theme, ThemeEngine};
 use crate::tui::AppEvent;
-use crate::ui::cockpit::{render_cockpit, CockpitState};
+use crate::ui::arg_builder::{ArgBuilderSection, ArgumentBuilderState};
+use crate::ui::cockpit::{render_cockpit, CockpitState, Pane2Config};
 use crate::ui::dir_picker::{
-    sanitize_user_path, DirectoryPickerFocus, DirectoryPickerState, DirectoryPickerTarget,
+    clean_display_path, sanitize_user_path, DirectoryPickerFocus, DirectoryPickerState,
+    DirectoryPickerTarget,
 };
-use crate::ui::modals::{filtered_palette, render_modal, ActiveModal};
+use crate::ui::guide::GUIDE_TOPICS;
+use crate::ui::modals::{
+    filtered_palette, render_modal, ActiveModal, ModalRenderCtx, UpdateModalPhase,
+};
 use crate::ui::onboarding::{render_onboarding, OnboardingState, OnboardingStep};
+use crate::ui::workspace_modals::{
+    build_launcher_entries, LauncherEntry, SplitWithProjectState, WorkspacesLauncherState,
+};
 use crate::ui::workspace_view::{
     render_workspace, SidebarFocus, WorkspaceRenderCtx, WorkspaceUiState,
 };
+use crate::ui::workspace_wizard::{
+    WizardLayoutTemplate, WorkspaceWizardState, WorkspaceWizardStep,
+};
+use crate::updater::UpdateEvent;
 use crate::widgets::pty_view::{key_event_to_pty_bytes, mouse_event_to_pty_bytes};
 use crate::workspace::{
-    hydrate_layout_node, LayoutNode, LayoutRecipe, SplitDirection, Tab, WorkspaceManager,
-    WorkspaceSnapshot,
+    hydrate_layout_node, LayoutNode, LayoutRecipe, SessionSpecSnapshot, SnapshotNode,
+    SplitDirection, Tab, TabSnapshot, WorkspaceManager, WorkspaceSnapshot,
 };
 use anyhow::Result;
 use crossterm::event::{
@@ -44,6 +62,11 @@ pub enum AppScreen {
     Cockpit,
     Workspace,
 }
+
+type CockpitLaunchSpecs = (
+    SessionSpecSnapshot,
+    Option<(SplitDirection, u16, SessionSpecSnapshot)>,
+);
 
 pub struct App {
     pub paths: AppPaths,
@@ -64,6 +87,9 @@ pub struct App {
     pub modal: Option<ActiveModal>,
     pub should_quit: bool,
     pub viewport_size: Rect,
+    pub update_available: Option<String>,
+    update_tx: mpsc::UnboundedSender<UpdateEvent>,
+    update_rx: mpsc::UnboundedReceiver<UpdateEvent>,
     scaffold_download_rx: Option<mpsc::UnboundedReceiver<Result<PathBuf, String>>>,
 }
 
@@ -111,6 +137,7 @@ impl App {
                 .iter()
                 .position(|t| t.name == theme.base.name)
                 .unwrap_or(1),
+            path_status: detect_current_exe_path_status(),
             ..Default::default()
         };
 
@@ -119,6 +146,8 @@ impl App {
             sidebar_focused: false,
             ..Default::default()
         };
+
+        let (update_tx, update_rx) = mpsc::unbounded_channel();
 
         let mut app = Self {
             paths,
@@ -139,10 +168,17 @@ impl App {
             modal: None,
             should_quit: false,
             viewport_size: Rect::new(0, 0, 120, 40),
+            update_available: None,
+            update_tx,
+            update_rx,
             scaffold_download_rx: None,
         };
         app.sync_cockpit_inspector_for_selection();
         Ok(app)
+    }
+
+    pub fn update_sender(&self) -> mpsc::UnboundedSender<UpdateEvent> {
+        self.update_tx.clone()
     }
 
     pub fn render(&mut self, frame: &mut Frame<'_>) {
@@ -161,12 +197,14 @@ impl App {
                 );
             }
             AppScreen::Cockpit => {
-                let filtered = filter_projects(&self.projects, &self.cockpit.search_query);
+                let query = self.cockpit.search_query.clone();
+                let filtered = filter_projects(&self.projects, &query);
                 let missing_parents = missing_parent_folders(&self.config);
+                self.cockpit.total_recents = self.config.recent_projects.len();
                 render_cockpit(
                     frame,
                     area,
-                    &self.cockpit,
+                    &mut self.cockpit,
                     &filtered,
                     &missing_parents,
                     &self.installed_harnesses,
@@ -180,6 +218,7 @@ impl App {
                     keybinds: &self.keybinds,
                     paths: &self.paths,
                     show_bottom_bar: self.config.show_bottom_bar,
+                    update_available: self.update_available.as_deref(),
                     theme: &self.theme,
                 };
                 render_workspace(frame, area, &ctx, &mut self.workspace_ui);
@@ -187,14 +226,18 @@ impl App {
         }
 
         if let Some(modal) = &mut self.modal {
-            render_modal(
-                frame,
-                area,
-                modal,
-                &self.config,
-                &self.installed_harnesses,
-                &self.theme,
-            );
+            let mctx = ModalRenderCtx {
+                config: &self.config,
+                paths: &self.paths,
+                registry: &self.registry,
+                installed: &self.installed_harnesses,
+                projects: &self.projects,
+                workspaces: &self.workspaces,
+                update_available: self.update_available.as_deref(),
+                path_in_env: self.onboarding.path_status.in_path,
+                theme: &self.theme,
+            };
+            render_modal(frame, area, modal, &mctx);
         }
     }
 
@@ -274,6 +317,87 @@ impl App {
         self.workspace_ui.spinner_tick = self.workspace_ui.spinner_tick.wrapping_add(1);
         self.pool.refresh_statuses();
 
+        while let Ok(evt) = self.update_rx.try_recv() {
+            match evt {
+                UpdateEvent::Available(ver) => {
+                    self.update_available = Some(ver.clone());
+                    self.cockpit.update_available = Some(ver);
+                }
+                UpdateEvent::CheckResult(res) => match res {
+                    Ok(Some(ver)) => {
+                        self.update_available = Some(ver.clone());
+                        self.cockpit.update_available = Some(ver.clone());
+                        if matches!(
+                            self.modal,
+                            Some(ActiveModal::SelfUpdate {
+                                phase: UpdateModalPhase::Checking
+                            })
+                        ) {
+                            self.modal = Some(ActiveModal::SelfUpdate {
+                                phase: UpdateModalPhase::Available { latest: ver },
+                            });
+                        }
+                    }
+                    Ok(None) => {
+                        if matches!(
+                            self.modal,
+                            Some(ActiveModal::SelfUpdate {
+                                phase: UpdateModalPhase::Checking
+                            })
+                        ) {
+                            self.modal = Some(ActiveModal::SelfUpdate {
+                                phase: UpdateModalPhase::UpToDate,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if matches!(
+                            self.modal,
+                            Some(ActiveModal::SelfUpdate {
+                                phase: UpdateModalPhase::Checking
+                            })
+                        ) {
+                            self.modal = Some(ActiveModal::SelfUpdate {
+                                phase: UpdateModalPhase::Failed { error: err },
+                            });
+                        }
+                    }
+                },
+                UpdateEvent::ApplyResult(res) => match res {
+                    Ok(report) if report.updated => {
+                        self.update_available = None;
+                        self.cockpit.update_available = None;
+                        let sibling_note = if let Some(warn) = report.sibling_warning {
+                            Some(format!("Warning: {}", warn))
+                        } else {
+                            report
+                                .sibling_synced
+                                .map(|p| format!("Synced sibling binary: {}", p.display()))
+                        };
+                        self.modal = Some(ActiveModal::SelfUpdate {
+                            phase: UpdateModalPhase::Complete {
+                                from_version: report.from_version,
+                                to_version: report.to_version,
+                                sibling_note,
+                            },
+                        });
+                    }
+                    Ok(_) => {
+                        self.update_available = None;
+                        self.cockpit.update_available = None;
+                        self.modal = Some(ActiveModal::SelfUpdate {
+                            phase: UpdateModalPhase::UpToDate,
+                        });
+                    }
+                    Err(err) => {
+                        self.modal = Some(ActiveModal::SelfUpdate {
+                            phase: UpdateModalPhase::Failed { error: err },
+                        });
+                    }
+                },
+            }
+        }
+
         let mut download_result = None;
         if let Some(rx) = &mut self.scaffold_download_rx {
             if let Ok(res) = rx.try_recv() {
@@ -307,6 +431,27 @@ impl App {
 
     fn handle_paste(&mut self, text: String) {
         let single_line = text.lines().next().unwrap_or("").trim().to_string();
+        if let Some(ActiveModal::ManageFolders { section, .. }) = &self.modal {
+            let sec = *section;
+            let res = self.quick_add_wd_path(sec, &text);
+            if let Some(ActiveModal::ManageFolders {
+                selected_idx,
+                status_msg,
+                ..
+            }) = &mut self.modal
+            {
+                match res {
+                    Ok((new_idx, msg)) => {
+                        *selected_idx = new_idx;
+                        *status_msg = Some(msg);
+                    }
+                    Err(err) => {
+                        *status_msg = Some(err);
+                    }
+                }
+            }
+            return;
+        }
         if let Some(modal) = &mut self.modal {
             match modal {
                 ActiveModal::DirectoryPicker(picker) => {
@@ -323,12 +468,47 @@ impl App {
                 ActiveModal::SaveWorkspace { name_input } => {
                     name_input.push_str(&single_line);
                 }
+                ActiveModal::WorkspacesLauncher(ws) => {
+                    if ws.saving_cockpit {
+                        ws.save_name_input.push_str(&single_line);
+                    }
+                }
+                ActiveModal::WorkspaceWizard(wiz) => {
+                    if wiz.step == WorkspaceWizardStep::Name {
+                        wiz.name_input.push_str(&single_line);
+                    } else if wiz.step == WorkspaceWizardStep::Panes && wiz.editing_extra_args {
+                        let idx = wiz.active_pane.min(wiz.panes.len().saturating_sub(1));
+                        if let Some(pane) = wiz.panes.get_mut(idx) {
+                            if !pane.extra_args_input.is_empty() {
+                                pane.extra_args_input.push(' ');
+                            }
+                            pane.extra_args_input.push_str(&single_line);
+                        }
+                    }
+                }
                 ActiveModal::CommandPalette {
                     query,
                     selected_idx,
                 } => {
                     query.push_str(&single_line);
                     *selected_idx = 0;
+                }
+                ActiveModal::ArgumentBuilder(builder) => {
+                    if builder.saving_preset {
+                        builder.save_preset_name.push_str(&single_line);
+                    } else if builder.editing_value {
+                        if builder.is_extra_row_selected() {
+                            if !builder.extra_args_input.is_empty() {
+                                builder.extra_args_input.push(' ');
+                            }
+                            builder.extra_args_input.push_str(&single_line);
+                        } else if let Some(row) = builder.flags.get_mut(builder.flag_idx) {
+                            if row.option.kind == FlagKind::Value {
+                                row.enabled = true;
+                                row.value.push_str(&single_line);
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -338,7 +518,7 @@ impl App {
         if self.screen == AppScreen::Cockpit && self.cockpit.search_active {
             self.cockpit.search_query.push_str(&single_line);
             self.cockpit.selected_project_idx = 0;
-            self.sync_cockpit_inspector_for_selection();
+            self.sync_active_cockpit_pane_for_selection();
             return;
         }
 
@@ -414,7 +594,31 @@ impl App {
             return;
         }
 
-        if key.kind != KeyEventKind::Press {
+        if key.kind != KeyEventKind::Press && !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            return;
+        }
+
+        if self.onboarding.step == OnboardingStep::QuickGuide {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('l') | KeyCode::Char('L') => {
+                    self.finish_onboarding();
+                }
+                KeyCode::Backspace => {
+                    if let Some(prev) = self.onboarding.step.prev() {
+                        self.onboarding.step = prev;
+                        self.onboarding.selected_idx = 0;
+                        self.onboarding.status_msg = None;
+                    }
+                }
+                _ => {
+                    let mut idx = self.onboarding.guide_idx;
+                    let launch = self.handle_guide_key(&mut idx, key, true);
+                    self.onboarding.guide_idx = idx;
+                    if launch {
+                        self.finish_onboarding();
+                    }
+                }
+            }
             return;
         }
 
@@ -508,8 +712,16 @@ impl App {
                         self.onboarding.harness_idx += 1;
                     }
                 }
-                OnboardingStep::KeymapAndTheme => {}
+                OnboardingStep::WelcomePath
+                | OnboardingStep::KeymapAndTheme
+                | OnboardingStep::QuickGuide => {}
             },
+            KeyCode::Char('p') | KeyCode::Char('P')
+                if self.onboarding.step == OnboardingStep::WelcomePath =>
+            {
+                let msg = self.handle_add_to_path_action();
+                self.onboarding.status_msg = Some(msg);
+            }
             KeyCode::Char('k') | KeyCode::Char('K')
                 if self.onboarding.step == OnboardingStep::KeymapAndTheme =>
             {
@@ -534,6 +746,18 @@ impl App {
             KeyCode::Left if self.onboarding.step == OnboardingStep::KeymapAndTheme => {
                 self.cycle_theme(-1);
             }
+            KeyCode::Char('l') | KeyCode::Char('L')
+                if self.onboarding.step == OnboardingStep::KeymapAndTheme =>
+            {
+                self.finish_onboarding();
+            }
+            KeyCode::Tab if self.onboarding.step == OnboardingStep::WelcomePath => {
+                if let Some(next) = self.onboarding.step.next() {
+                    self.onboarding.step = next;
+                    self.onboarding.selected_idx = 0;
+                    self.onboarding.status_msg = None;
+                }
+            }
             KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('N') => {
                 if self.onboarding.step == OnboardingStep::DefaultHarness {
                     if let Some(h) = self.installed_harnesses.get(self.onboarding.harness_idx) {
@@ -549,6 +773,128 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_guide_key(
+        &mut self,
+        selected_idx: &mut usize,
+        key: KeyEvent,
+        is_onboarding: bool,
+    ) -> bool {
+        let len = GUIDE_TOPICS.len();
+        if len == 0 {
+            return false;
+        }
+        *selected_idx = (*selected_idx).min(len - 1);
+
+        match key.code {
+            KeyCode::Up => {
+                *selected_idx = selected_idx.saturating_sub(1);
+                self.onboarding.status_msg = None;
+            }
+            KeyCode::Down => {
+                if *selected_idx + 1 < len {
+                    *selected_idx += 1;
+                }
+                self.onboarding.status_msg = None;
+            }
+            KeyCode::Char(c @ '1'..='7') => {
+                let target = (c as usize) - ('1' as usize);
+                if target < len {
+                    *selected_idx = target;
+                    self.onboarding.status_msg = None;
+                }
+            }
+            KeyCode::Char(' ') => {
+                let id = GUIDE_TOPICS[*selected_idx].id;
+                let reviewed = self.config.toggle_guide_topic_reviewed(id);
+                let _ = self.config.save(&self.paths);
+                if is_onboarding {
+                    self.onboarding.status_msg = Some(if reviewed {
+                        format!(
+                            "Marked '{}' as [x] reviewed.",
+                            GUIDE_TOPICS[*selected_idx].title
+                        )
+                    } else {
+                        format!("Unchecked '{}'.", GUIDE_TOPICS[*selected_idx].title)
+                    });
+                }
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                let all_done = GUIDE_TOPICS
+                    .iter()
+                    .all(|t| self.config.is_guide_topic_reviewed(t.id));
+                if all_done {
+                    self.config.reviewed_guide_topics.clear();
+                } else {
+                    for t in GUIDE_TOPICS {
+                        self.config.mark_guide_topic_reviewed(t.id);
+                    }
+                }
+                let _ = self.config.save(&self.paths);
+                if is_onboarding {
+                    self.onboarding.status_msg = Some(if all_done {
+                        "Cleared all topic checkmarks.".to_string()
+                    } else {
+                        "All 7 Quick Guide topics marked [x]! Press [L] or [Enter] to Launch Cockpit."
+                            .to_string()
+                    });
+                }
+            }
+            KeyCode::Enter => {
+                let cur_id = GUIDE_TOPICS[*selected_idx].id;
+                let was_reviewed = self.config.is_guide_topic_reviewed(cur_id);
+                self.config.mark_guide_topic_reviewed(cur_id);
+                let _ = self.config.save(&self.paths);
+                if *selected_idx + 1 < len {
+                    *selected_idx += 1;
+                    if is_onboarding {
+                        self.onboarding.status_msg = None;
+                    }
+                } else if is_onboarding {
+                    if was_reviewed {
+                        return true;
+                    }
+                    self.onboarding.status_msg = Some(
+                        "End of guide! Press [Enter] again or [L] to enter Launch Cockpit."
+                            .to_string(),
+                    );
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn handle_add_to_path_action(&mut self) -> String {
+        if self.onboarding.path_status.in_path {
+            return "Code SPOG is already detected in your PATH.".to_string();
+        }
+        let Some(dir) = self.onboarding.path_status.exe_dir.clone() else {
+            return "Unable to determine executable directory.".to_string();
+        };
+
+        if cfg!(windows) {
+            match add_dir_to_user_path(&dir) {
+                Ok(added) => {
+                    self.onboarding.path_status.in_path = true;
+                    self.onboarding.path_status.added_in_session = added;
+                    if added {
+                        "Added to Windows User PATH! Open a new terminal to launch globally."
+                            .to_string()
+                    } else {
+                        "Already present in Windows User PATH.".to_string()
+                    }
+                }
+                Err(err) => format!("Failed to update User PATH: {}", err),
+            }
+        } else {
+            let cmd = unix_install_command(&dir);
+            match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(cmd)) {
+                Ok(()) => "Copied install command to clipboard.".to_string(),
+                Err(err) => format!("Clipboard unavailable: {}", err),
+            }
         }
     }
 
@@ -568,6 +914,12 @@ impl App {
             self.open_new_project_modal();
             return;
         }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
+        {
+            self.open_workspace_wizard(false);
+            return;
+        }
 
         if self.cockpit.search_active {
             match key.code {
@@ -575,7 +927,7 @@ impl App {
                     self.cockpit.search_active = false;
                     self.cockpit.search_query.clear();
                     self.cockpit.selected_project_idx = 0;
-                    self.sync_cockpit_inspector_for_selection();
+                    self.sync_active_cockpit_pane_for_selection();
                 }
                 KeyCode::Enter => {
                     self.cockpit.search_active = false;
@@ -583,12 +935,12 @@ impl App {
                 KeyCode::Backspace => {
                     self.cockpit.search_query.pop();
                     self.cockpit.selected_project_idx = 0;
-                    self.sync_cockpit_inspector_for_selection();
+                    self.sync_active_cockpit_pane_for_selection();
                 }
                 KeyCode::Char(c) => {
                     self.cockpit.search_query.push(c);
                     self.cockpit.selected_project_idx = 0;
-                    self.sync_cockpit_inspector_for_selection();
+                    self.sync_active_cockpit_pane_for_selection();
                 }
                 _ => {}
             }
@@ -611,53 +963,183 @@ impl App {
             KeyCode::Up => {
                 self.cockpit.selected_project_idx =
                     self.cockpit.selected_project_idx.saturating_sub(1);
-                self.sync_cockpit_inspector_for_selection();
+                self.sync_active_cockpit_pane_for_selection();
             }
             KeyCode::Down => {
                 if self.cockpit.selected_project_idx + 1 < filtered_len {
                     self.cockpit.selected_project_idx += 1;
-                    self.sync_cockpit_inspector_for_selection();
+                    self.sync_active_cockpit_pane_for_selection();
+                }
+            }
+            KeyCode::Tab => {
+                if self.cockpit.selected_recipe() == LayoutRecipe::Solo {
+                    self.cockpit.status_msg =
+                        Some("Switch Layout Recipe [L] from Solo to configure Pane 2.".to_string());
+                } else {
+                    let target = if self.cockpit.editing_pane == 0 { 1 } else { 0 };
+                    self.set_cockpit_editing_pane(target);
                 }
             }
             KeyCode::Char('l') | KeyCode::Char('L') => {
                 self.cockpit.selected_recipe_idx =
                     (self.cockpit.selected_recipe_idx + 1) % LayoutRecipe::all().len();
+                let next_recipe = self.cockpit.selected_recipe();
+                if next_recipe == LayoutRecipe::Solo {
+                    if self.cockpit.editing_pane == 1 {
+                        self.cockpit.editing_pane = 0;
+                        if let Some(p1) = self.cockpit.pane1_locked_dir.take() {
+                            let _ = self.focus_project_by_path(&p1);
+                        }
+                        self.cockpit.status_msg = None;
+                    }
+                } else {
+                    self.cockpit.split_ratio = next_recipe.default_ratio();
+                    self.cockpit.status_msg = None;
+                }
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                if self.cockpit.selected_recipe() == LayoutRecipe::Solo {
+                    self.cockpit.status_msg = Some(
+                        "Switch Layout Recipe [L] from Solo to adjust split ratio.".to_string(),
+                    );
+                } else {
+                    self.cockpit.split_ratio = (self.cockpit.split_ratio + 5).min(80);
+                    self.cockpit.status_msg = None;
+                }
+            }
+            KeyCode::Char('-') | KeyCode::Char('_') => {
+                if self.cockpit.selected_recipe() == LayoutRecipe::Solo {
+                    self.cockpit.status_msg = Some(
+                        "Switch Layout Recipe [L] from Solo to adjust split ratio.".to_string(),
+                    );
+                } else {
+                    self.cockpit.split_ratio = self.cockpit.split_ratio.saturating_sub(5).max(20);
+                    self.cockpit.status_msg = None;
+                }
+            }
+            KeyCode::Char('v') | KeyCode::Char('V') => {
+                if self.cockpit.selected_recipe() == LayoutRecipe::Solo {
+                    self.cockpit.status_msg = Some(
+                        "Switch Layout Recipe [L] from Solo to toggle split orientation."
+                            .to_string(),
+                    );
+                } else {
+                    self.cockpit.split_direction = match self.cockpit.split_direction {
+                        SplitDirection::Vertical => SplitDirection::Horizontal,
+                        SplitDirection::Horizontal => SplitDirection::Vertical,
+                    };
+                    self.cockpit.status_msg = None;
+                }
             }
             KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Right => {
                 if !self.installed_harnesses.is_empty() {
-                    self.cockpit.selected_harness_idx =
-                        (self.cockpit.selected_harness_idx + 1) % self.installed_harnesses.len();
-                    self.cockpit.selected_preset_idx = 0;
+                    if self.cockpit.editing_pane == 1 {
+                        let base = self
+                            .cockpit
+                            .pane2
+                            .harness_idx
+                            .unwrap_or(self.cockpit.selected_harness_idx);
+                        let next = (base + 1) % self.installed_harnesses.len();
+                        self.cockpit.pane2.harness_idx = Some(next);
+                        self.cockpit.pane2.preset_idx = 0;
+                        self.cockpit.pane2.custom_args = None;
+                    } else {
+                        self.cockpit.selected_harness_idx = (self.cockpit.selected_harness_idx + 1)
+                            % self.installed_harnesses.len();
+                        self.cockpit.selected_preset_idx = 0;
+                        self.cockpit.custom_args = None;
+                    }
                 }
             }
             KeyCode::Left => {
                 if !self.installed_harnesses.is_empty() {
-                    self.cockpit.selected_harness_idx = self
-                        .cockpit
-                        .selected_harness_idx
-                        .checked_sub(1)
-                        .unwrap_or(self.installed_harnesses.len() - 1);
-                    self.cockpit.selected_preset_idx = 0;
+                    if self.cockpit.editing_pane == 1 {
+                        let base = self
+                            .cockpit
+                            .pane2
+                            .harness_idx
+                            .unwrap_or(self.cockpit.selected_harness_idx);
+                        let prev = base
+                            .checked_sub(1)
+                            .unwrap_or(self.installed_harnesses.len() - 1);
+                        self.cockpit.pane2.harness_idx = Some(prev);
+                        self.cockpit.pane2.preset_idx = 0;
+                        self.cockpit.pane2.custom_args = None;
+                    } else {
+                        self.cockpit.selected_harness_idx = self
+                            .cockpit
+                            .selected_harness_idx
+                            .checked_sub(1)
+                            .unwrap_or(self.installed_harnesses.len() - 1);
+                        self.cockpit.selected_preset_idx = 0;
+                        self.cockpit.custom_args = None;
+                    }
                 }
             }
             KeyCode::Char('p') | KeyCode::Char('P') => {
-                if let Some(h) = self
+                if self.cockpit.editing_pane == 1 {
+                    let h_idx = self
+                        .cockpit
+                        .pane2
+                        .harness_idx
+                        .unwrap_or(self.cockpit.selected_harness_idx);
+                    self.cockpit.pane2.harness_idx = Some(h_idx);
+                    if let Some(h) = self.installed_harnesses.get(h_idx) {
+                        let len = h.def.all_presets().len().max(1);
+                        self.cockpit.pane2.preset_idx = (self.cockpit.pane2.preset_idx + 1) % len;
+                        self.cockpit.pane2.custom_args = None;
+                    }
+                } else if let Some(h) = self
                     .installed_harnesses
                     .get(self.cockpit.selected_harness_idx)
                 {
                     let len = h.def.all_presets().len().max(1);
                     self.cockpit.selected_preset_idx = (self.cockpit.selected_preset_idx + 1) % len;
+                    self.cockpit.custom_args = None;
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                if self.cockpit.selected_recipe() != LayoutRecipe::Solo {
+                    self.cockpit.pane2 = Pane2Config::default();
+                    self.cockpit.status_msg = Some("Reset Pane 2 to recipe default.".to_string());
+                }
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                self.open_argument_builder();
+            }
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                self.modal = Some(ActiveModal::ManageFolders {
+                    section: 0,
+                    selected_idx: 0,
+                    return_to_settings: false,
+                    status_msg: None,
+                });
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') => {
+                if self.cockpit.editing_pane == 1 {
+                    self.open_browse_wd_picker(DirectoryPickerTarget::CockpitSetPane2Dir);
+                } else {
+                    self.open_browse_wd_picker(DirectoryPickerTarget::CockpitOpenFolder);
+                }
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                self.toggle_pin_selected_cockpit_project();
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') => {
+                if self.update_available.is_some() {
+                    self.start_in_place_update();
+                } else {
+                    self.open_update_check_modal();
                 }
             }
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 self.modal = Some(ActiveModal::Settings { selected_row: 0 });
             }
+            KeyCode::Char('?') => {
+                self.modal = Some(ActiveModal::QuickGuide { selected_idx: 0 });
+            }
             KeyCode::Char('w') | KeyCode::Char('W') => {
-                if !self.workspaces.tabs.is_empty() {
-                    self.screen = AppScreen::Workspace;
-                } else if let Err(err) = self.resume_last_session() {
-                    self.cockpit.status_msg = Some(format!("No saved session: {}", err));
-                }
+                self.modal = Some(ActiveModal::WorkspacesLauncher(Box::default()));
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 if let Err(err) = self.resume_last_session() {
@@ -670,8 +1152,8 @@ impl App {
             KeyCode::Char('e') | KeyCode::Char('E') => {
                 self.relink_selected_missing_project();
             }
-            KeyCode::Char('d') | KeyCode::Char('D') => {
-                self.remove_selected_missing_project();
+            KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                self.remove_selected_cockpit_project();
             }
             KeyCode::Enter => {
                 if let Err(err) = self.launch_selected_cockpit_project() {
@@ -679,6 +1161,28 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn set_cockpit_editing_pane(&mut self, target_pane: usize) {
+        if self.cockpit.selected_recipe() == LayoutRecipe::Solo {
+            return;
+        }
+        if target_pane == 1 && self.cockpit.editing_pane != 1 {
+            if let Some(p1) = self.selected_cockpit_project_clone() {
+                self.cockpit.pane1_locked_dir = Some(p1.path);
+            }
+            self.cockpit.editing_pane = 1;
+            if let Some(p2) = self.cockpit.pane2.project_dir.clone() {
+                let _ = self.focus_project_by_path(&p2);
+            }
+            self.cockpit.status_msg = None;
+        } else if target_pane == 0 && self.cockpit.editing_pane != 0 {
+            self.cockpit.editing_pane = 0;
+            if let Some(p1) = self.cockpit.pane1_locked_dir.take() {
+                let _ = self.focus_project_by_path(&p1);
+            }
+            self.cockpit.status_msg = None;
         }
     }
 
@@ -729,27 +1233,172 @@ impl App {
         )));
     }
 
-    fn remove_selected_missing_project(&mut self) {
+    fn toggle_pin_selected_cockpit_project(&mut self) {
         let Some(proj) = self.selected_cockpit_project_clone() else {
             return;
         };
-        if !proj.missing {
-            return;
-        }
-        let target_key = crate::config::normalize_project_key(&proj.path);
-        self.config
-            .pinned_paths
-            .retain(|p| crate::config::normalize_project_key(p) != target_key);
-        self.config
-            .recent_projects
-            .retain(|p| crate::config::normalize_project_key(p) != target_key);
+        let pinned = self.config.toggle_pinned_path(&proj.path);
         let _ = self.config.save(&self.paths);
         self.projects = discover_projects(&self.config);
+        let _ = self.focus_project_by_path(&proj.path);
+        self.cockpit.status_msg = Some(if pinned {
+            format!("Pinned WD: {}", proj.path.display())
+        } else {
+            format!("Unpinned WD: {}", proj.path.display())
+        });
+    }
+
+    fn remove_selected_cockpit_project(&mut self) {
+        let Some(proj) = self.selected_cockpit_project_clone() else {
+            return;
+        };
+        if !proj.missing && matches!(proj.group, ProjectGroup::ParentFolder(_)) {
+            self.cockpit.status_msg = Some(
+                "Discovered via parent folder; press [F] to manage parent folders".to_string(),
+            );
+            return;
+        }
+        let is_recent = matches!(proj.group, ProjectGroup::Recent);
+        if is_recent {
+            self.config.remove_recent_project(&proj.path);
+        } else {
+            let target_key = normalize_project_key(&proj.path);
+            self.config
+                .pinned_paths
+                .retain(|p| !normalize_project_key(p).eq_ignore_ascii_case(&target_key));
+            if proj.missing {
+                self.config.remove_recent_project(&proj.path);
+            }
+        }
+        let _ = self.config.save(&self.paths);
+        self.projects = discover_projects(&self.config);
+        let filtered_len = filter_projects(&self.projects, &self.cockpit.search_query).len();
         self.cockpit.selected_project_idx = self
             .cockpit
             .selected_project_idx
-            .min(self.projects.len().saturating_sub(1));
-        self.cockpit.status_msg = Some(format!("Removed missing path {}", proj.path.display()));
+            .min(filtered_len.saturating_sub(1));
+        self.sync_cockpit_inspector_for_selection();
+        self.cockpit.status_msg = Some(if is_recent {
+            format!(
+                "Removed recent WD {} (folder untouched on disk)",
+                proj.path.display()
+            )
+        } else if proj.missing {
+            format!("Removed missing path {}", proj.path.display())
+        } else {
+            format!("Removed WD {}", proj.path.display())
+        });
+    }
+
+    /// Moves the Cockpit project list cursor to `dir` without modifying pane harness state.
+    fn focus_project_by_path(&mut self, dir: &std::path::Path) -> bool {
+        let key = normalize_project_key(dir);
+        let filtered = filter_projects(&self.projects, &self.cockpit.search_query);
+        if let Some(idx) = filtered
+            .iter()
+            .position(|p| normalize_project_key(&p.path).eq_ignore_ascii_case(&key))
+        {
+            self.cockpit.selected_project_idx = idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn select_project_by_path(&mut self, dir: &std::path::Path) {
+        if self.focus_project_by_path(dir) {
+            self.sync_cockpit_inspector_for_selection();
+        }
+    }
+
+    pub fn select_or_add_working_dir(&mut self, dir: PathBuf) {
+        let cleaned = PathBuf::from(clean_display_path(&dir));
+        self.config.record_recent_project(&cleaned);
+        let _ = self.config.save(&self.paths);
+        self.projects = discover_projects(&self.config);
+        self.cockpit.search_query.clear();
+        self.cockpit.search_active = false;
+        self.select_project_by_path(&cleaned);
+        self.cockpit.status_msg = Some(format!(
+            "Selected WD: {} (Enter to launch, S to pin)",
+            cleaned.display()
+        ));
+    }
+
+    fn open_browse_wd_picker(&mut self, target: DirectoryPickerTarget) {
+        let seed = self
+            .selected_cockpit_project_clone()
+            .and_then(|p| {
+                if p.path.is_dir() {
+                    Some(p.path)
+                } else {
+                    p.path.parent().map(PathBuf::from)
+                }
+            })
+            .or_else(|| self.config.parent_folders.first().cloned())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        self.modal = Some(ActiveModal::DirectoryPicker(Box::new(
+            DirectoryPickerState::open("Browse / Open Working Directory", &seed, target),
+        )));
+    }
+
+    fn quick_add_wd_path(&mut self, section: usize, raw: &str) -> Result<(usize, String), String> {
+        let cleaned = sanitize_user_path(raw);
+        if cleaned.as_os_str().is_empty() {
+            return Err("No directory path provided.".to_string());
+        }
+        if !cleaned.is_dir() {
+            return Err(format!(
+                "Directory does not exist: {} (press A to create/browse)",
+                cleaned.display()
+            ));
+        }
+        let resolved = cleaned
+            .canonicalize()
+            .map(|p| PathBuf::from(clean_display_path(&p)))
+            .unwrap_or(cleaned);
+
+        if section == 0 {
+            let added = self.config.add_parent_folder(&resolved);
+            let _ = self.config.save(&self.paths);
+            self.projects = discover_projects(&self.config);
+            let idx = self
+                .config
+                .parent_folders
+                .iter()
+                .position(|p| {
+                    normalize_project_key(p).eq_ignore_ascii_case(&normalize_project_key(&resolved))
+                })
+                .unwrap_or(self.config.parent_folders.len().saturating_sub(1));
+            let msg = if added {
+                format!("Added parent folder {}", resolved.display())
+            } else {
+                format!("Already listed: {}", resolved.display())
+            };
+            Ok((idx, msg))
+        } else {
+            let added = self.config.add_pinned_path(&resolved);
+            let _ = self.config.save(&self.paths);
+            self.projects = discover_projects(&self.config);
+            let idx = if section == 1 {
+                self.config
+                    .pinned_paths
+                    .iter()
+                    .position(|p| {
+                        normalize_project_key(p)
+                            .eq_ignore_ascii_case(&normalize_project_key(&resolved))
+                    })
+                    .unwrap_or(self.config.pinned_paths.len().saturating_sub(1))
+            } else {
+                0
+            };
+            let msg = if added {
+                format!("Pinned WD {}", resolved.display())
+            } else {
+                format!("Already pinned: {}", resolved.display())
+            };
+            Ok((idx, msg))
+        }
     }
 
     fn handle_workspace_key(&mut self, key: KeyEvent) {
@@ -778,12 +1427,19 @@ impl App {
             return;
         }
 
+        if !self.keybinds.pass_through
+            && !self.keybinds.prefix_armed
+            && self.try_handle_pane_scroll_key(key)
+        {
+            return;
+        }
+
         let outcome = self.keybinds.process_workspace_key(key);
         match outcome {
             KeyInputOutcome::Action(act) => self.execute_action(act),
             KeyInputOutcome::PrefixArmed => {
                 self.workspace_ui.toast = Some(
-                    "PREFIX: | SplitV, _ SplitH, c NewTab, 1..9 Jump, s Sidebar, v Paste, p Palette, k Cockpit, q Quit".to_string(),
+                    "PREFIX: | SplitV, _ SplitH, c Tab, 1..9 Jump, w SaveWS, s Side, v Paste, p Palette, k Cockpit, q Quit".to_string(),
                 );
             }
             KeyInputOutcome::PrefixCancelled => {
@@ -802,10 +1458,64 @@ impl App {
                         .unwrap_or(false);
                     let bytes = key_event_to_pty_bytes(key, app_cursor);
                     if !bytes.is_empty() {
+                        if let Some(s) = self.pool.get(&session_id) {
+                            s.reset_scrollback();
+                        }
                         let _ = self.pool.write_input(&session_id, &bytes);
                     }
                 }
             }
+        }
+    }
+
+    fn try_handle_pane_scroll_key(&mut self, key: KeyEvent) -> bool {
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+            || !key.modifiers.contains(KeyModifiers::SHIFT)
+        {
+            return false;
+        }
+        if !matches!(key.code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::End) {
+            return false;
+        }
+        let Some(session_id) = self.workspaces.focused_session_id().map(str::to_string) else {
+            return false;
+        };
+        let Some(session) = self.pool.get(&session_id) else {
+            return false;
+        };
+        let (_, alt_screen, _) = session.mouse_scroll_context();
+        if alt_screen {
+            return false;
+        }
+        let step = self
+            .workspace_ui
+            .pane_rects
+            .iter()
+            .find(|(id, _)| id == &session_id)
+            .map(|(_, r)| (r.height as usize / 2).max(3))
+            .unwrap_or(10);
+        match key.code {
+            KeyCode::PageUp => {
+                let offset = session.scroll_up(step);
+                self.workspace_ui.toast =
+                    Some(format!("Scrollback +{} lines (Shift+End to reset)", offset));
+                true
+            }
+            KeyCode::PageDown => {
+                let offset = session.scroll_down(step);
+                self.workspace_ui.toast = if offset > 0 {
+                    Some(format!("Scrollback +{} lines", offset))
+                } else {
+                    Some("Back at live output".to_string())
+                };
+                true
+            }
+            KeyCode::End if session.scrollback_offset() > 0 => {
+                session.reset_scrollback();
+                self.workspace_ui.toast = Some("Back at live output".to_string());
+                true
+            }
+            _ => false,
         }
     }
 
@@ -895,6 +1605,12 @@ impl App {
                         let _ = self.apply_snapshot(snap.clone(), true);
                     }
                 }
+                true
+            }
+            KeyCode::Char('s') | KeyCode::Char('S')
+                if self.workspace_ui.sidebar_section == SidebarFocus::Workspaces =>
+            {
+                self.execute_action(Action::SaveWorkspace);
                 true
             }
             KeyCode::Char('p') | KeyCode::Char('P')
@@ -1114,7 +1830,7 @@ impl App {
                     *selected_row = selected_row.saturating_sub(1);
                 }
                 KeyCode::Down => {
-                    if *selected_row < 6 {
+                    if *selected_row < 10 {
                         *selected_row += 1;
                     }
                 }
@@ -1122,7 +1838,45 @@ impl App {
                     if *selected_row == 0 {
                         self.cycle_theme(-1);
                         let _ = self.config.save(&self.paths);
+                    } else if *selected_row == 5 {
+                        self.config.max_cockpit_recents =
+                            self.config.max_cockpit_recents.saturating_sub(1);
+                        let _ = self.config.save(&self.paths);
+                        self.projects = discover_projects(&self.config);
+                        let filtered_len =
+                            filter_projects(&self.projects, &self.cockpit.search_query).len();
+                        self.cockpit.selected_project_idx = self
+                            .cockpit
+                            .selected_project_idx
+                            .min(filtered_len.saturating_sub(1));
+                        self.sync_cockpit_inspector_for_selection();
                     }
+                }
+                KeyCode::Char('-') | KeyCode::Char('_') if *selected_row == 5 => {
+                    self.config.max_cockpit_recents =
+                        self.config.max_cockpit_recents.saturating_sub(1);
+                    let _ = self.config.save(&self.paths);
+                    self.projects = discover_projects(&self.config);
+                    let filtered_len =
+                        filter_projects(&self.projects, &self.cockpit.search_query).len();
+                    self.cockpit.selected_project_idx = self
+                        .cockpit
+                        .selected_project_idx
+                        .min(filtered_len.saturating_sub(1));
+                    self.sync_cockpit_inspector_for_selection();
+                }
+                KeyCode::Char('+') | KeyCode::Char('=') if *selected_row == 5 => {
+                    self.config.max_cockpit_recents =
+                        (self.config.max_cockpit_recents + 1).min(MAX_STORED_RECENTS);
+                    let _ = self.config.save(&self.paths);
+                    self.projects = discover_projects(&self.config);
+                    let filtered_len =
+                        filter_projects(&self.projects, &self.cockpit.search_query).len();
+                    self.cockpit.selected_project_idx = self
+                        .cockpit
+                        .selected_project_idx
+                        .min(filtered_len.saturating_sub(1));
+                    self.sync_cockpit_inspector_for_selection();
                 }
                 KeyCode::Right | KeyCode::Enter => match *selected_row {
                     0 => {
@@ -1163,17 +1917,50 @@ impl App {
                         let _ = self.config.save(&self.paths);
                     }
                     5 => {
+                        self.config.max_cockpit_recents = if key.code == KeyCode::Enter {
+                            (self.config.max_cockpit_recents + 1) % (MAX_STORED_RECENTS + 1)
+                        } else {
+                            (self.config.max_cockpit_recents + 1).min(MAX_STORED_RECENTS)
+                        };
+                        let _ = self.config.save(&self.paths);
+                        self.projects = discover_projects(&self.config);
+                        let filtered_len =
+                            filter_projects(&self.projects, &self.cockpit.search_query).len();
+                        self.cockpit.selected_project_idx = self
+                            .cockpit
+                            .selected_project_idx
+                            .min(filtered_len.saturating_sub(1));
+                        self.sync_cockpit_inspector_for_selection();
+                    }
+                    6 => {
                         keep_modal = false;
                         self.modal = Some(ActiveModal::ManageFolders {
                             section: 0,
                             selected_idx: 0,
+                            return_to_settings: true,
                             status_msg: None,
                         });
                     }
-                    6 => {
+                    7 => {
                         keep_modal = false;
-                        self.onboarding.step = OnboardingStep::ParentFolders;
+                        self.onboarding.step = OnboardingStep::WelcomePath;
+                        self.onboarding.path_status = detect_current_exe_path_status();
+                        self.onboarding.status_msg = None;
                         self.screen = AppScreen::Onboarding;
+                    }
+                    8 => {
+                        keep_modal = false;
+                        self.open_update_check_modal();
+                    }
+                    9 => {
+                        keep_modal = false;
+                        let msg = self.handle_add_to_path_action();
+                        self.cockpit.status_msg = Some(msg.clone());
+                        self.workspace_ui.toast = Some(msg);
+                    }
+                    10 => {
+                        keep_modal = false;
+                        self.modal = Some(ActiveModal::QuickGuide { selected_idx: 0 });
                     }
                     _ => {}
                 },
@@ -1182,104 +1969,257 @@ impl App {
             ActiveModal::ManageFolders {
                 section,
                 selected_idx,
+                return_to_settings,
                 status_msg,
             } => {
-                let list_len = if *section == 0 {
-                    self.config.parent_folders.len()
-                } else {
-                    self.config.pinned_paths.len()
+                let list_len = match *section {
+                    0 => self.config.parent_folders.len(),
+                    1 => self.config.pinned_paths.len(),
+                    _ => self.config.recent_projects.len(),
                 };
-                match key.code {
-                    KeyCode::Esc => {
-                        keep_modal = false;
-                        self.modal = Some(ActiveModal::Settings { selected_row: 5 });
-                    }
-                    KeyCode::Tab => {
-                        *section = if *section == 0 { 1 } else { 0 };
-                        *selected_idx = 0;
-                        *status_msg = None;
-                    }
-                    KeyCode::Up => {
-                        *selected_idx = selected_idx.saturating_sub(1);
-                    }
-                    KeyCode::Down => {
-                        if *selected_idx + 1 < list_len {
-                            *selected_idx += 1;
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+                {
+                    match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                        Ok(txt) => match self.quick_add_wd_path(*section, &txt) {
+                            Ok((idx, msg)) => {
+                                *selected_idx = idx;
+                                *status_msg = Some(msg);
+                            }
+                            Err(err) => *status_msg = Some(err),
+                        },
+                        Err(err) => {
+                            *status_msg = Some(format!("Clipboard unavailable: {}", err));
                         }
                     }
-                    KeyCode::Char('a') | KeyCode::Char('A') => {
-                        let (title, target) = if *section == 0 {
-                            (
-                                "Add Parent Folder",
-                                DirectoryPickerTarget::SettingsAddParentFolder,
-                            )
-                        } else {
-                            (
-                                "Add Pinned Path",
-                                DirectoryPickerTarget::SettingsAddPinnedPath,
-                            )
-                        };
-                        let seed = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                        keep_modal = false;
-                        self.modal = Some(ActiveModal::DirectoryPicker(Box::new(
-                            DirectoryPickerState::open(title, &seed, target),
-                        )));
-                    }
-                    KeyCode::Char('e') | KeyCode::Char('E') if list_len > 0 => {
-                        let idx = (*selected_idx).min(list_len - 1);
-                        let (title, seed, target) = if *section == 0 {
-                            (
-                                "Relink Parent Folder",
-                                self.config.parent_folders[idx].clone(),
-                                DirectoryPickerTarget::SettingsRelinkParentFolder(idx),
-                            )
-                        } else {
-                            (
-                                "Relink Pinned Path",
-                                self.config.pinned_paths[idx].clone(),
-                                DirectoryPickerTarget::SettingsRelinkPinnedPath(idx),
-                            )
-                        };
-                        keep_modal = false;
-                        self.modal = Some(ActiveModal::DirectoryPicker(Box::new(
-                            DirectoryPickerState::open(title, &seed, target),
-                        )));
-                    }
-                    KeyCode::Char('c') | KeyCode::Char('C') if list_len > 0 => {
-                        let idx = (*selected_idx).min(list_len - 1);
-                        let target_path = if *section == 0 {
-                            self.config.parent_folders[idx].clone()
-                        } else {
-                            self.config.pinned_paths[idx].clone()
-                        };
-                        if target_path.is_dir() {
-                            *status_msg = Some("Directory already exists.".to_string());
-                        } else {
-                            match fs::create_dir_all(&target_path) {
-                                Ok(()) => {
-                                    self.projects = discover_projects(&self.config);
-                                    *status_msg =
-                                        Some(format!("Recreated {}", target_path.display()));
-                                }
+                } else if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+                    && *section == 2
+                {
+                    let cleared = self.config.clear_recent_projects();
+                    let _ = self.config.save(&self.paths);
+                    self.projects = discover_projects(&self.config);
+                    self.cockpit.selected_project_idx = 0;
+                    self.sync_cockpit_inspector_for_selection();
+                    *selected_idx = 0;
+                    *status_msg = Some(if cleared > 0 {
+                        format!("Cleared {} recent WD(s).", cleared)
+                    } else {
+                        "Recent WDs list is already empty.".to_string()
+                    });
+                } else {
+                    match key.code {
+                        KeyCode::Esc => {
+                            keep_modal = false;
+                            if *return_to_settings {
+                                self.modal = Some(ActiveModal::Settings { selected_row: 6 });
+                            }
+                        }
+                        KeyCode::Tab | KeyCode::Right => {
+                            *section = (*section + 1) % 3;
+                            *selected_idx = 0;
+                            *status_msg = None;
+                        }
+                        KeyCode::BackTab | KeyCode::Left => {
+                            *section = (*section + 2) % 3;
+                            *selected_idx = 0;
+                            *status_msg = None;
+                        }
+                        KeyCode::Up => {
+                            *selected_idx = selected_idx.saturating_sub(1);
+                        }
+                        KeyCode::Down => {
+                            if *selected_idx + 1 < list_len {
+                                *selected_idx += 1;
+                            }
+                        }
+                        KeyCode::Char('a') | KeyCode::Char('A') => {
+                            let (title, target) = if *section == 0 {
+                                (
+                                    "Add Parent Folder",
+                                    DirectoryPickerTarget::ManageAddParentFolder {
+                                        return_to_settings: *return_to_settings,
+                                    },
+                                )
+                            } else {
+                                (
+                                    "Add Pinned Working Directory",
+                                    DirectoryPickerTarget::ManageAddPinnedPath {
+                                        return_to_settings: *return_to_settings,
+                                    },
+                                )
+                            };
+                            let seed =
+                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                            keep_modal = false;
+                            self.modal = Some(ActiveModal::DirectoryPicker(Box::new(
+                                DirectoryPickerState::open(title, &seed, target),
+                            )));
+                        }
+                        KeyCode::Char('v') | KeyCode::Char('V') => {
+                            match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                                Ok(txt) => match self.quick_add_wd_path(*section, &txt) {
+                                    Ok((idx, msg)) => {
+                                        *selected_idx = idx;
+                                        *status_msg = Some(msg);
+                                    }
+                                    Err(err) => *status_msg = Some(err),
+                                },
                                 Err(err) => {
-                                    *status_msg = Some(format!("Create failed: {}", err));
+                                    *status_msg = Some(format!("Clipboard unavailable: {}", err));
                                 }
                             }
                         }
-                    }
-                    KeyCode::Char('d') | KeyCode::Char('D') if list_len > 0 => {
-                        let idx = (*selected_idx).min(list_len - 1);
-                        if *section == 0 {
-                            self.config.parent_folders.remove(idx);
-                        } else {
-                            self.config.pinned_paths.remove(idx);
+                        KeyCode::Char('.') => {
+                            let cwd = std::env::current_dir()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_else(|_| ".".to_string());
+                            match self.quick_add_wd_path(*section, &cwd) {
+                                Ok((idx, msg)) => {
+                                    *selected_idx = idx;
+                                    *status_msg = Some(msg);
+                                }
+                                Err(err) => *status_msg = Some(err),
+                            }
                         }
-                        let _ = self.config.save(&self.paths);
-                        self.projects = discover_projects(&self.config);
-                        *selected_idx = idx.saturating_sub(1);
-                        *status_msg = Some("Removed path.".to_string());
+                        KeyCode::Char('p') | KeyCode::Char('P')
+                            if *section == 2 && list_len > 0 =>
+                        {
+                            let idx = (*selected_idx).min(list_len - 1);
+                            let path = self.config.recent_projects[idx].clone();
+                            let added = self.config.add_pinned_path(&path);
+                            let _ = self.config.save(&self.paths);
+                            self.projects = discover_projects(&self.config);
+                            *status_msg = Some(if added {
+                                format!("Pinned {}", path.display())
+                            } else {
+                                format!("Already pinned: {}", path.display())
+                            });
+                        }
+                        KeyCode::Enter if *section != 0 && list_len > 0 => {
+                            let idx = (*selected_idx).min(list_len - 1);
+                            let path = if *section == 1 {
+                                self.config.pinned_paths[idx].clone()
+                            } else {
+                                self.config.recent_projects[idx].clone()
+                            };
+                            if !path.is_dir() {
+                                *status_msg = Some(
+                                    "Directory missing; press C to recreate or E to relink."
+                                        .to_string(),
+                                );
+                            } else {
+                                keep_modal = false;
+                                if self.screen == AppScreen::Workspace {
+                                    if let Err(err) = self.open_directory_in_new_tab(path) {
+                                        self.workspace_ui.toast =
+                                            Some(format!("Open folder failed: {}", err));
+                                    }
+                                } else {
+                                    self.select_or_add_working_dir(path);
+                                }
+                            }
+                        }
+                        KeyCode::Char('e') | KeyCode::Char('E') if list_len > 0 => {
+                            let idx = (*selected_idx).min(list_len - 1);
+                            let (title, seed, target) = match *section {
+                                0 => (
+                                    "Relink Parent Folder",
+                                    self.config.parent_folders[idx].clone(),
+                                    DirectoryPickerTarget::ManageRelinkParentFolder {
+                                        idx,
+                                        return_to_settings: *return_to_settings,
+                                    },
+                                ),
+                                1 => (
+                                    "Relink Pinned WD",
+                                    self.config.pinned_paths[idx].clone(),
+                                    DirectoryPickerTarget::ManageRelinkPinnedPath {
+                                        idx,
+                                        return_to_settings: *return_to_settings,
+                                    },
+                                ),
+                                _ => (
+                                    "Relink Recent WD",
+                                    self.config.recent_projects[idx].clone(),
+                                    DirectoryPickerTarget::ManageRelinkRecentPath {
+                                        idx,
+                                        return_to_settings: *return_to_settings,
+                                    },
+                                ),
+                            };
+                            keep_modal = false;
+                            self.modal = Some(ActiveModal::DirectoryPicker(Box::new(
+                                DirectoryPickerState::open(title, &seed, target),
+                            )));
+                        }
+                        KeyCode::Char('c') | KeyCode::Char('C') if list_len > 0 => {
+                            let idx = (*selected_idx).min(list_len - 1);
+                            let target_path = match *section {
+                                0 => self.config.parent_folders[idx].clone(),
+                                1 => self.config.pinned_paths[idx].clone(),
+                                _ => self.config.recent_projects[idx].clone(),
+                            };
+                            if target_path.is_dir() {
+                                *status_msg = Some("Directory already exists.".to_string());
+                            } else {
+                                match fs::create_dir_all(&target_path) {
+                                    Ok(()) => {
+                                        self.projects = discover_projects(&self.config);
+                                        *status_msg =
+                                            Some(format!("Recreated {}", target_path.display()));
+                                    }
+                                    Err(err) => {
+                                        *status_msg = Some(format!("Create failed: {}", err));
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete
+                            if list_len > 0 =>
+                        {
+                            let idx = (*selected_idx).min(list_len - 1);
+                            let new_len = match *section {
+                                0 => {
+                                    self.config.parent_folders.remove(idx);
+                                    self.config.parent_folders.len()
+                                }
+                                1 => {
+                                    self.config.pinned_paths.remove(idx);
+                                    self.config.pinned_paths.len()
+                                }
+                                _ => {
+                                    self.config.recent_projects.remove(idx);
+                                    self.config.recent_projects.len()
+                                }
+                            };
+                            let _ = self.config.save(&self.paths);
+                            self.projects = discover_projects(&self.config);
+                            self.cockpit.selected_project_idx = self
+                                .cockpit
+                                .selected_project_idx
+                                .min(self.projects.len().saturating_sub(1));
+                            self.sync_cockpit_inspector_for_selection();
+                            *selected_idx = idx.min(new_len.saturating_sub(1));
+                            *status_msg = Some(if *section == 2 {
+                                "Removed recent WD.".to_string()
+                            } else {
+                                "Removed path.".to_string()
+                            });
+                        }
+                        KeyCode::Char('x') | KeyCode::Char('X') => {
+                            let removed = self.config.prune_missing_in_section(*section);
+                            let _ = self.config.save(&self.paths);
+                            self.projects = discover_projects(&self.config);
+                            *selected_idx = 0;
+                            *status_msg = if removed > 0 {
+                                Some(format!("Pruned {} missing path(s).", removed))
+                            } else {
+                                Some("No missing paths in this section.".to_string())
+                            };
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             ActiveModal::DirectoryPicker(picker) => {
@@ -1291,6 +2231,9 @@ impl App {
                     keep_modal = false;
                     self.restore_parent_modal_after_picker(&picker.target);
                 }
+            }
+            ActiveModal::ArgumentBuilder(builder) => {
+                keep_modal = self.handle_arg_builder_key(builder, key);
             }
             ActiveModal::SwapHarness { selected_idx } => match key.code {
                 KeyCode::Esc => keep_modal = false,
@@ -1316,11 +2259,437 @@ impl App {
                 }
                 _ => {}
             },
+            ActiveModal::SelfUpdate { phase } => match phase {
+                UpdateModalPhase::Checking => {
+                    if key.code == KeyCode::Esc {
+                        keep_modal = false;
+                    }
+                }
+                UpdateModalPhase::Available { .. } => match key.code {
+                    KeyCode::Esc => keep_modal = false,
+                    KeyCode::Enter | KeyCode::Char('u') | KeyCode::Char('U') => {
+                        keep_modal = false;
+                        self.start_in_place_update();
+                    }
+                    _ => {}
+                },
+                UpdateModalPhase::UpToDate => {
+                    if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+                        keep_modal = false;
+                    }
+                }
+                UpdateModalPhase::Downloading { .. } => {}
+                UpdateModalPhase::Complete { .. } => match key.code {
+                    KeyCode::Enter => {
+                        keep_modal = false;
+                        self.should_quit = true;
+                    }
+                    KeyCode::Esc => keep_modal = false,
+                    _ => {}
+                },
+                UpdateModalPhase::Failed { .. } => match key.code {
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        keep_modal = false;
+                        self.start_in_place_update();
+                    }
+                    KeyCode::Esc | KeyCode::Enter => keep_modal = false,
+                    _ => {}
+                },
+            },
+            ActiveModal::SplitWithProject(split) => {
+                keep_modal = self.handle_split_with_project_key(split, key);
+            }
+            ActiveModal::WorkspacesLauncher(ws) => {
+                keep_modal = self.handle_workspaces_launcher_key(ws, key);
+            }
+            ActiveModal::WorkspaceWizard(wiz) => {
+                keep_modal = self.handle_workspace_wizard_key(wiz, key);
+            }
+            ActiveModal::QuickGuide { selected_idx } => {
+                if key.code == KeyCode::Esc {
+                    keep_modal = false;
+                } else {
+                    let _ = self.handle_guide_key(selected_idx, key, false);
+                }
+            }
         }
 
         if keep_modal && self.modal.is_none() {
             self.modal = Some(modal);
         }
+    }
+
+    pub fn open_update_check_modal(&mut self) {
+        if let Some(latest) = self.update_available.clone() {
+            self.modal = Some(ActiveModal::SelfUpdate {
+                phase: UpdateModalPhase::Available { latest },
+            });
+            return;
+        }
+
+        self.modal = Some(ActiveModal::SelfUpdate {
+            phase: UpdateModalPhase::Checking,
+        });
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let tx = self.update_tx.clone();
+            tokio::spawn(async move {
+                let res =
+                    match tokio::task::spawn_blocking(crate::updater::check_latest_version).await {
+                        Ok(Ok(opt)) => Ok(opt),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(e) => Err(format!("Task panic: {}", e)),
+                    };
+                let _ = tx.send(UpdateEvent::CheckResult(res));
+            });
+        }
+    }
+
+    pub fn start_in_place_update(&mut self) {
+        self.modal = Some(ActiveModal::SelfUpdate {
+            phase: UpdateModalPhase::Downloading {
+                target_version: self.update_available.clone(),
+            },
+        });
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let tx = self.update_tx.clone();
+            tokio::spawn(async move {
+                let res = match tokio::task::spawn_blocking(crate::updater::perform_update).await {
+                    Ok(Ok(report)) => Ok(report),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(e) => Err(format!("Task panic: {}", e)),
+                };
+                let _ = tx.send(UpdateEvent::ApplyResult(res));
+            });
+        }
+    }
+
+    fn refresh_installed_harnesses(&mut self) {
+        self.installed_harnesses = probe_installed_harnesses(&self.registry);
+    }
+
+    pub fn open_argument_builder(&mut self) {
+        let is_pane2 = self.cockpit.editing_pane == 1;
+        let h_idx = if is_pane2 {
+            self.cockpit
+                .pane2
+                .harness_idx
+                .unwrap_or(self.cockpit.selected_harness_idx)
+        } else {
+            self.cockpit.selected_harness_idx
+        };
+        let selected_h = self
+            .installed_harnesses
+            .get(h_idx)
+            .or_else(|| self.installed_harnesses.first());
+        let Some(h) = selected_h else {
+            self.cockpit.status_msg = Some("No installed harnesses detected.".to_string());
+            return;
+        };
+        let (initial_args, proj_dir) = if is_pane2 {
+            let args = if let Some(custom) = &self.cockpit.pane2.custom_args {
+                custom.clone()
+            } else {
+                let all = h.def.all_presets();
+                all.get(self.cockpit.pane2.preset_idx % all.len().max(1))
+                    .map(|p| p.args.clone())
+                    .unwrap_or_default()
+            };
+            let dir = self
+                .cockpit
+                .pane2
+                .project_dir
+                .clone()
+                .or_else(|| self.cockpit.pane1_locked_dir.clone());
+            (args, dir)
+        } else {
+            let args = if let Some(custom) = &self.cockpit.custom_args {
+                custom.clone()
+            } else {
+                let all = h.def.all_presets();
+                all.get(self.cockpit.selected_preset_idx % all.len().max(1))
+                    .map(|p| p.args.clone())
+                    .unwrap_or_default()
+            };
+            let dir = self.selected_cockpit_project_clone().map(|p| p.path);
+            (args, dir)
+        };
+        let mut builder = ArgumentBuilderState::from_harness(&h.def, &initial_args, proj_dir);
+        builder.target_pane = if is_pane2 { 1 } else { 0 };
+        self.modal = Some(ActiveModal::ArgumentBuilder(Box::new(builder)));
+    }
+
+    fn handle_arg_builder_key(
+        &mut self,
+        builder: &mut ArgumentBuilderState,
+        key: KeyEvent,
+    ) -> bool {
+        if builder.saving_preset {
+            match key.code {
+                KeyCode::Esc => {
+                    builder.saving_preset = false;
+                    builder.save_preset_name.clear();
+                }
+                KeyCode::Backspace => {
+                    builder.save_preset_name.pop();
+                }
+                KeyCode::Char(c) => {
+                    builder.save_preset_name.push(c);
+                }
+                KeyCode::Enter => {
+                    let name = builder.save_preset_name.trim().to_string();
+                    if name.is_empty() {
+                        builder.status_msg = Some("Enter a preset name first.".to_string());
+                    } else {
+                        let args = builder.composed_args();
+                        let preset = ArgumentPreset {
+                            name: name.clone(),
+                            args,
+                            description: "Saved user preset".to_string(),
+                        };
+                        self.registry
+                            .upsert_saved_preset(&builder.harness_id, preset);
+                        if let Err(err) = self.registry.save(&self.paths) {
+                            builder.status_msg = Some(format!("Failed to save preset: {}", err));
+                            return true;
+                        }
+                        self.refresh_installed_harnesses();
+                        let target_h_idx = if builder.target_pane == 1 {
+                            self.cockpit
+                                .pane2
+                                .harness_idx
+                                .unwrap_or(self.cockpit.selected_harness_idx)
+                        } else {
+                            self.cockpit.selected_harness_idx
+                        };
+                        if let Some(h) = self.installed_harnesses.get(target_h_idx) {
+                            if let Some(idx) = h
+                                .def
+                                .all_presets()
+                                .iter()
+                                .position(|p| p.name.eq_ignore_ascii_case(&name))
+                            {
+                                if builder.target_pane == 1 {
+                                    self.cockpit.pane2.harness_idx = Some(target_h_idx);
+                                    self.cockpit.pane2.preset_idx = idx;
+                                } else {
+                                    self.cockpit.selected_preset_idx = idx;
+                                }
+                            }
+                        }
+                        if builder.target_pane == 1 {
+                            self.cockpit.pane2.custom_args = None;
+                        } else {
+                            self.cockpit.custom_args = None;
+                        }
+                        self.cockpit.status_msg = Some(format!("Saved preset '{}'", name));
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if builder.editing_value {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+            {
+                if let Ok(txt) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                    let clean = txt.lines().next().unwrap_or("").trim();
+                    if builder.is_extra_row_selected() {
+                        if !builder.extra_args_input.is_empty() && !clean.is_empty() {
+                            builder.extra_args_input.push(' ');
+                        }
+                        builder.extra_args_input.push_str(clean);
+                    } else if let Some(row) = builder.flags.get_mut(builder.flag_idx) {
+                        row.enabled = true;
+                        row.value.push_str(clean);
+                    }
+                }
+                return true;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    builder.editing_value = false;
+                }
+                KeyCode::Backspace => {
+                    if builder.is_extra_row_selected() {
+                        builder.extra_args_input.pop();
+                    } else if let Some(row) = builder.flags.get_mut(builder.flag_idx) {
+                        row.value.pop();
+                    }
+                }
+                KeyCode::Char(c) => {
+                    if builder.is_extra_row_selected() {
+                        builder.extra_args_input.push(c);
+                    } else if let Some(row) = builder.flags.get_mut(builder.flag_idx) {
+                        row.enabled = true;
+                        row.value.push(c);
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if key.kind != KeyEventKind::Press && !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            return true;
+        }
+
+        match key.code {
+            KeyCode::Esc => return false,
+            KeyCode::Tab => {
+                builder.section = match builder.section {
+                    ArgBuilderSection::Flags => ArgBuilderSection::Presets,
+                    ArgBuilderSection::Presets => ArgBuilderSection::Flags,
+                };
+                builder.status_msg = None;
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') => {
+                if builder.target_pane == 1 {
+                    let h_idx = self
+                        .cockpit
+                        .pane2
+                        .harness_idx
+                        .unwrap_or(self.cockpit.selected_harness_idx);
+                    self.cockpit.pane2.harness_idx = Some(h_idx);
+                    self.cockpit.pane2.custom_args = Some(builder.composed_args());
+                } else {
+                    self.cockpit.custom_args = Some(builder.composed_args());
+                }
+                self.cockpit.status_msg =
+                    Some(format!("Using once: {}", builder.command_preview()));
+                return false;
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                builder.saving_preset = true;
+                builder.save_preset_name.clear();
+                builder.status_msg = None;
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                let composed = builder.composed_args();
+                if let Some(proj) = &builder.project_dir {
+                    self.config.remember_project_harness(
+                        proj,
+                        &builder.harness_id,
+                        "Custom",
+                        composed.clone(),
+                    );
+                    let _ = self.config.save(&self.paths);
+                    if builder.target_pane == 1 {
+                        let h_idx = self
+                            .cockpit
+                            .pane2
+                            .harness_idx
+                            .unwrap_or(self.cockpit.selected_harness_idx);
+                        self.cockpit.pane2.harness_idx = Some(h_idx);
+                        self.cockpit.pane2.custom_args = Some(composed);
+                    } else {
+                        self.cockpit.custom_args = Some(composed);
+                    }
+                    self.cockpit.status_msg = Some(format!(
+                        "Set project default for {}: {}",
+                        proj.display(),
+                        builder.command_preview()
+                    ));
+                    return false;
+                } else {
+                    builder.status_msg = Some(
+                        "No project selected; use [U] Use Once or [S] Save Preset.".to_string(),
+                    );
+                }
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                builder.section = ArgBuilderSection::Flags;
+                builder.flag_idx = builder.flags.len();
+                builder.editing_value = true;
+            }
+            KeyCode::Up => match builder.section {
+                ArgBuilderSection::Flags => {
+                    builder.flag_idx = builder.flag_idx.saturating_sub(1);
+                }
+                ArgBuilderSection::Presets => {
+                    builder.preset_idx = builder.preset_idx.saturating_sub(1);
+                }
+            },
+            KeyCode::Down => match builder.section {
+                ArgBuilderSection::Flags => {
+                    if builder.flag_idx < builder.flags.len() {
+                        builder.flag_idx += 1;
+                    }
+                }
+                ArgBuilderSection::Presets => {
+                    let count = self
+                        .registry
+                        .find(&builder.harness_id)
+                        .map(|d| d.all_presets().len())
+                        .unwrap_or(0);
+                    if builder.preset_idx + 1 < count {
+                        builder.preset_idx += 1;
+                    }
+                }
+            },
+            KeyCode::Char(' ') if builder.section == ArgBuilderSection::Flags => {
+                if let Some(row) = builder.flags.get_mut(builder.flag_idx) {
+                    row.enabled = !row.enabled;
+                } else {
+                    builder.editing_value = true;
+                }
+            }
+            KeyCode::Enter => match builder.section {
+                ArgBuilderSection::Flags => {
+                    if builder.is_extra_row_selected() {
+                        builder.editing_value = true;
+                    } else if let Some(row) = builder.flags.get_mut(builder.flag_idx) {
+                        match row.option.kind {
+                            FlagKind::Bool => row.enabled = !row.enabled,
+                            FlagKind::Value => {
+                                row.enabled = true;
+                                builder.editing_value = true;
+                            }
+                        }
+                    }
+                }
+                ArgBuilderSection::Presets => {
+                    if let Some(def) = self.registry.find(&builder.harness_id) {
+                        let all = def.all_presets();
+                        if let Some(preset) = all.get(builder.preset_idx) {
+                            let loaded_args = preset.args.clone();
+                            let loaded_name = preset.name.clone();
+                            builder.load_args(&loaded_args);
+                            builder.status_msg = Some(format!("Loaded preset '{}'", loaded_name));
+                        }
+                    }
+                }
+            },
+            KeyCode::Char('d') | KeyCode::Char('D')
+                if builder.section == ArgBuilderSection::Presets =>
+            {
+                let saved_name = self.registry.find(&builder.harness_id).and_then(|def| {
+                    let rec_len = def.recommended_presets.len();
+                    if builder.preset_idx >= rec_len {
+                        def.saved_presets
+                            .get(builder.preset_idx - rec_len)
+                            .map(|p| p.name.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(name) = saved_name {
+                    self.registry
+                        .delete_saved_preset(&builder.harness_id, &name);
+                    let _ = self.registry.save(&self.paths);
+                    self.refresh_installed_harnesses();
+                    builder.preset_idx = builder.preset_idx.saturating_sub(1);
+                    builder.status_msg = Some(format!("Deleted saved preset '{}'", name));
+                } else {
+                    builder.status_msg =
+                        Some("Built-in recommended presets cannot be deleted.".to_string());
+                }
+            }
+            _ => {}
+        }
+        true
     }
 
     fn handle_directory_picker_key(
@@ -1462,31 +2831,42 @@ impl App {
                 }
                 self.onboarding.status_msg = None;
             }
-            DirectoryPickerTarget::SettingsAddParentFolder => {
-                if !self.config.parent_folders.contains(&picked) {
-                    self.config.parent_folders.push(picked);
-                }
+            DirectoryPickerTarget::ManageAddParentFolder { return_to_settings } => {
+                let added = self.config.add_parent_folder(&picked);
                 let _ = self.config.save(&self.paths);
                 self.projects = discover_projects(&self.config);
+                let msg = if added {
+                    "Added parent folder.".to_string()
+                } else {
+                    "Parent folder already listed.".to_string()
+                };
                 self.modal = Some(ActiveModal::ManageFolders {
                     section: 0,
                     selected_idx: self.config.parent_folders.len().saturating_sub(1),
-                    status_msg: Some("Added parent folder.".to_string()),
+                    return_to_settings,
+                    status_msg: Some(msg),
                 });
             }
-            DirectoryPickerTarget::SettingsAddPinnedPath => {
-                if !self.config.pinned_paths.contains(&picked) {
-                    self.config.pinned_paths.push(picked);
-                }
+            DirectoryPickerTarget::ManageAddPinnedPath { return_to_settings } => {
+                let added = self.config.add_pinned_path(&picked);
                 let _ = self.config.save(&self.paths);
                 self.projects = discover_projects(&self.config);
+                let msg = if added {
+                    "Added pinned WD.".to_string()
+                } else {
+                    "WD already pinned.".to_string()
+                };
                 self.modal = Some(ActiveModal::ManageFolders {
                     section: 1,
                     selected_idx: self.config.pinned_paths.len().saturating_sub(1),
-                    status_msg: Some("Added pinned path.".to_string()),
+                    return_to_settings,
+                    status_msg: Some(msg),
                 });
             }
-            DirectoryPickerTarget::SettingsRelinkParentFolder(idx) => {
+            DirectoryPickerTarget::ManageRelinkParentFolder {
+                idx,
+                return_to_settings,
+            } => {
                 if idx < self.config.parent_folders.len() {
                     self.config.parent_folders[idx] = picked;
                     let _ = self.config.save(&self.paths);
@@ -1495,10 +2875,14 @@ impl App {
                 self.modal = Some(ActiveModal::ManageFolders {
                     section: 0,
                     selected_idx: idx,
+                    return_to_settings,
                     status_msg: Some("Relinked parent folder.".to_string()),
                 });
             }
-            DirectoryPickerTarget::SettingsRelinkPinnedPath(idx) => {
+            DirectoryPickerTarget::ManageRelinkPinnedPath {
+                idx,
+                return_to_settings,
+            } => {
                 if idx < self.config.pinned_paths.len() {
                     self.config.pinned_paths[idx] = picked;
                     let _ = self.config.save(&self.paths);
@@ -1507,8 +2891,73 @@ impl App {
                 self.modal = Some(ActiveModal::ManageFolders {
                     section: 1,
                     selected_idx: idx,
-                    status_msg: Some("Relinked pinned path.".to_string()),
+                    return_to_settings,
+                    status_msg: Some("Relinked pinned WD.".to_string()),
                 });
+            }
+            DirectoryPickerTarget::ManageRelinkRecentPath {
+                idx,
+                return_to_settings,
+            } => {
+                if idx < self.config.recent_projects.len() {
+                    self.config.recent_projects[idx] = picked;
+                    let _ = self.config.save(&self.paths);
+                    self.projects = discover_projects(&self.config);
+                }
+                self.modal = Some(ActiveModal::ManageFolders {
+                    section: 2,
+                    selected_idx: idx,
+                    return_to_settings,
+                    status_msg: Some("Relinked recent WD.".to_string()),
+                });
+            }
+            DirectoryPickerTarget::CockpitOpenFolder => {
+                self.select_or_add_working_dir(picked);
+            }
+            DirectoryPickerTarget::CockpitSetPane2Dir => {
+                let cleaned = PathBuf::from(clean_display_path(&picked));
+                self.config.record_recent_project(&cleaned);
+                let _ = self.config.save(&self.paths);
+                self.projects = discover_projects(&self.config);
+                self.cockpit.pane2.project_dir = Some(cleaned.clone());
+                self.sync_pane2_harness_for_path(&cleaned);
+                let _ = self.focus_project_by_path(&cleaned);
+                self.cockpit.status_msg = Some(format!("Pane 2 WD set to {}", cleaned.display()));
+            }
+            DirectoryPickerTarget::WorkspaceOpenFolder => {
+                if let Err(err) = self.open_directory_in_new_tab(picked) {
+                    self.workspace_ui.toast = Some(format!("Open folder failed: {}", err));
+                }
+            }
+            DirectoryPickerTarget::SplitModalBrowseDir {
+                direction,
+                harness_idx,
+                preset_idx,
+            } => {
+                self.modal = Some(ActiveModal::SplitWithProject(Box::new(
+                    SplitWithProjectState {
+                        direction,
+                        project_idx: 0,
+                        custom_dir: Some(picked),
+                        harness_idx,
+                        preset_idx,
+                        status_msg: None,
+                    },
+                )));
+            }
+            DirectoryPickerTarget::WorkspaceWizardBrowseDir(mut wiz) => {
+                let cleaned = PathBuf::from(clean_display_path(&picked));
+                self.config.record_recent_project(&cleaned);
+                let _ = self.config.save(&self.paths);
+                self.projects = discover_projects(&self.config);
+                let idx = wiz.active_pane.min(wiz.panes.len().saturating_sub(1));
+                if let Some(pane) = wiz.panes.get_mut(idx) {
+                    pane.project_dir = Some(cleaned.clone());
+                }
+                self.sync_wizard_pane_harness(&mut wiz, idx);
+                self.sync_wizard_project_cursor(&mut wiz);
+                wiz.status_msg = Some(format!("Pane {} WD set to {}", idx + 1, cleaned.display()));
+                self.modal = Some(ActiveModal::WorkspaceWizard(wiz));
             }
             DirectoryPickerTarget::CockpitRelinkProject(old_path) => {
                 let old_key = crate::config::normalize_project_key(&old_path);
@@ -1556,24 +3005,59 @@ impl App {
 
     fn restore_parent_modal_after_picker(&mut self, target: &DirectoryPickerTarget) {
         match target {
-            DirectoryPickerTarget::SettingsAddParentFolder
-            | DirectoryPickerTarget::SettingsRelinkParentFolder(_) => {
+            DirectoryPickerTarget::ManageAddParentFolder { return_to_settings }
+            | DirectoryPickerTarget::ManageRelinkParentFolder {
+                return_to_settings, ..
+            } => {
                 self.modal = Some(ActiveModal::ManageFolders {
                     section: 0,
                     selected_idx: 0,
+                    return_to_settings: *return_to_settings,
                     status_msg: None,
                 });
             }
-            DirectoryPickerTarget::SettingsAddPinnedPath
-            | DirectoryPickerTarget::SettingsRelinkPinnedPath(_) => {
+            DirectoryPickerTarget::ManageAddPinnedPath { return_to_settings }
+            | DirectoryPickerTarget::ManageRelinkPinnedPath {
+                return_to_settings, ..
+            } => {
                 self.modal = Some(ActiveModal::ManageFolders {
                     section: 1,
                     selected_idx: 0,
+                    return_to_settings: *return_to_settings,
+                    status_msg: None,
+                });
+            }
+            DirectoryPickerTarget::ManageRelinkRecentPath {
+                return_to_settings, ..
+            } => {
+                self.modal = Some(ActiveModal::ManageFolders {
+                    section: 2,
+                    selected_idx: 0,
+                    return_to_settings: *return_to_settings,
                     status_msg: None,
                 });
             }
             DirectoryPickerTarget::NewProjectParent => {
                 self.open_new_project_modal();
+            }
+            DirectoryPickerTarget::SplitModalBrowseDir {
+                direction,
+                harness_idx,
+                preset_idx,
+            } => {
+                self.modal = Some(ActiveModal::SplitWithProject(Box::new(
+                    SplitWithProjectState {
+                        direction: *direction,
+                        project_idx: 0,
+                        custom_dir: None,
+                        harness_idx: *harness_idx,
+                        preset_idx: *preset_idx,
+                        status_msg: None,
+                    },
+                )));
+            }
+            DirectoryPickerTarget::WorkspaceWizardBrowseDir(wiz) => {
+                self.modal = Some(ActiveModal::WorkspaceWizard(wiz.clone()));
             }
             _ => {}
         }
@@ -1610,7 +3094,51 @@ impl App {
             return;
         }
 
-        if self.modal.is_some() || self.screen != AppScreen::Workspace {
+        if let Some(ActiveModal::WorkspaceWizard(_)) = &self.modal {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                if let Some(ActiveModal::WorkspaceWizard(mut wiz)) = self.modal.take() {
+                    if wiz.step == WorkspaceWizardStep::Panes {
+                        if let Some((pane_idx, _)) = wiz
+                            .pane_tab_rects
+                            .iter()
+                            .find(|(_, r)| rect_contains(*r, mouse.column, mouse.row))
+                            .copied()
+                        {
+                            wiz.active_pane = pane_idx;
+                            wiz.editing_extra_args = false;
+                            wiz.status_msg = None;
+                            self.sync_wizard_project_cursor(&mut wiz);
+                        }
+                    }
+                    self.modal = Some(ActiveModal::WorkspaceWizard(wiz));
+                }
+            }
+            return;
+        }
+
+        if self.modal.is_some() {
+            return;
+        }
+
+        if self.screen == AppScreen::Cockpit {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                if let Some(r1) = self.cockpit.pane1_card_rect {
+                    if rect_contains(r1, mouse.column, mouse.row) {
+                        self.set_cockpit_editing_pane(0);
+                        return;
+                    }
+                }
+                if let Some(r2) = self.cockpit.pane2_card_rect {
+                    if rect_contains(r2, mouse.column, mouse.row) {
+                        self.set_cockpit_editing_pane(1);
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        if self.screen != AppScreen::Workspace {
             return;
         }
 
@@ -1642,9 +3170,21 @@ impl App {
                     return;
                 }
             }
+            if let Some(save_rect) = self.workspace_ui.save_ws_button_rect {
+                if rect_contains(save_rect, mouse.column, mouse.row) {
+                    self.execute_action(Action::SaveWorkspace);
+                    return;
+                }
+            }
             if let Some(cockpit_rect) = self.workspace_ui.cockpit_button_rect {
                 if rect_contains(cockpit_rect, mouse.column, mouse.row) {
                     self.execute_action(Action::OpenCockpit);
+                    return;
+                }
+            }
+            if let Some(upd_rect) = self.workspace_ui.update_button_rect {
+                if rect_contains(upd_rect, mouse.column, mouse.row) {
+                    self.open_update_check_modal();
                     return;
                 }
             }
@@ -1673,21 +3213,64 @@ impl App {
             }
         }
 
-        // Forward mouse events to the pane under the pointer if the child requested mouse tracking.
+        // Route wheel scrolling & mouse events to the pane under the pointer.
         for (sess_id, rect) in &self.workspace_ui.pane_rects {
             if rect_contains(*rect, mouse.column, mouse.row) {
-                let mode = self
+                let (mode, alt_screen, app_cursor) = self
                     .pool
                     .get(sess_id)
-                    .and_then(|s| {
-                        s.parser
-                            .lock()
-                            .ok()
-                            .map(|p| p.screen().mouse_protocol_mode())
-                    })
-                    .unwrap_or(vt100::MouseProtocolMode::None);
-                if let Some(bytes) = mouse_event_to_pty_bytes(mouse, *rect, mode) {
-                    let _ = self.pool.write_input(sess_id, &bytes);
+                    .map(|s| s.mouse_scroll_context())
+                    .unwrap_or((vt100::MouseProtocolMode::None, false, false));
+                let is_scroll = matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                );
+                let force_host_scroll =
+                    is_scroll && mouse.modifiers.contains(KeyModifiers::SHIFT) && !alt_screen;
+
+                if !force_host_scroll && !matches!(mode, vt100::MouseProtocolMode::None) {
+                    if let Some(bytes) = mouse_event_to_pty_bytes(mouse, *rect, mode) {
+                        let _ = self.pool.write_input(sess_id, &bytes);
+                    }
+                } else if is_scroll {
+                    if !alt_screen {
+                        if let Some(session) = self.pool.get(sess_id) {
+                            match mouse.kind {
+                                MouseEventKind::ScrollUp => {
+                                    session.scroll_up(3);
+                                }
+                                MouseEventKind::ScrollDown => {
+                                    session.scroll_down(3);
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        let unit: &[u8] = match mouse.kind {
+                            MouseEventKind::ScrollUp => {
+                                if app_cursor {
+                                    b"\x1bOA"
+                                } else {
+                                    b"\x1b[A"
+                                }
+                            }
+                            MouseEventKind::ScrollDown => {
+                                if app_cursor {
+                                    b"\x1bOB"
+                                } else {
+                                    b"\x1b[B"
+                                }
+                            }
+                            _ => b"",
+                        };
+                        if !unit.is_empty() {
+                            let mut seq = Vec::with_capacity(unit.len() * 3);
+                            for _ in 0..3 {
+                                seq.extend_from_slice(unit);
+                            }
+                            let _ = self.pool.write_input(sess_id, &seq);
+                        }
+                    }
                 }
                 break;
             }
@@ -1731,7 +3314,11 @@ impl App {
             }
             Action::SaveWorkspace => {
                 self.modal = Some(ActiveModal::SaveWorkspace {
-                    name_input: String::new(),
+                    name_input: self
+                        .workspaces
+                        .active_workspace_name
+                        .clone()
+                        .unwrap_or_default(),
                 });
             }
             Action::SwapHarness => {
@@ -1743,6 +3330,8 @@ impl App {
             Action::SplitHorizontal => {
                 let _ = self.split_focused_pane(SplitDirection::Horizontal);
             }
+            Action::ResizePaneGrow => self.resize_focused_pane(5),
+            Action::ResizePaneShrink => self.resize_focused_pane(-5),
             Action::NewTab => {
                 let _ = self.spawn_new_default_tab();
             }
@@ -1806,6 +3395,20 @@ impl App {
         }
     }
 
+    fn resize_focused_pane(&mut self, delta: i16) {
+        let Some(tab) = self.workspaces.active_tab_mut() else {
+            return;
+        };
+        let focused = tab.focused_session_id.clone();
+        if let Some(pct) = tab.root.resize_pane(&focused, delta) {
+            self.sync_pane_sizes();
+            self.persist_last_session();
+            self.workspace_ui.toast = Some(format!("Pane split: {}/{}", pct, 100 - pct));
+        } else {
+            self.workspace_ui.toast = Some("Split the pane first to resize".to_string());
+        }
+    }
+
     pub fn close_tab_at(&mut self, tab_idx: usize) {
         if tab_idx >= self.workspaces.tabs.len() {
             return;
@@ -1829,16 +3432,45 @@ impl App {
     fn run_palette_command(&mut self, id: &str) {
         match id {
             "cockpit" => self.execute_action(Action::OpenCockpit),
+            "workspaces" => {
+                self.modal = Some(ActiveModal::WorkspacesLauncher(Box::default()));
+            }
+            "create_workspace" => self.open_workspace_wizard(false),
+            "guide" => {
+                self.modal = Some(ActiveModal::QuickGuide { selected_idx: 0 });
+            }
+            "manage_folders" => {
+                self.modal = Some(ActiveModal::ManageFolders {
+                    section: 0,
+                    selected_idx: 0,
+                    return_to_settings: false,
+                    status_msg: None,
+                });
+            }
+            "open_folder" => {
+                let target = if self.screen == AppScreen::Workspace {
+                    DirectoryPickerTarget::WorkspaceOpenFolder
+                } else {
+                    DirectoryPickerTarget::CockpitOpenFolder
+                };
+                self.open_browse_wd_picker(target);
+            }
+            "edit_args" => self.open_argument_builder(),
             "new_tab" => self.execute_action(Action::NewTab),
             "close_pane" => self.execute_action(Action::ClosePane),
             "close_tab" => self.execute_action(Action::CloseTab),
             "split_v" => self.execute_action(Action::SplitVertical),
             "split_h" => self.execute_action(Action::SplitHorizontal),
+            "resize_grow" => self.execute_action(Action::ResizePaneGrow),
+            "resize_shrink" => self.execute_action(Action::ResizePaneShrink),
+            "split_v_project" => self.open_split_with_project_modal(SplitDirection::Vertical),
+            "split_h_project" => self.open_split_with_project_modal(SplitDirection::Horizontal),
             "smart_paste" => self.execute_action(Action::SmartPaste),
             "save_ws" => self.execute_action(Action::SaveWorkspace),
             "swap_harness" => self.execute_action(Action::SwapHarness),
             "toggle_sidebar" => self.execute_action(Action::ToggleSidebar),
             "settings" => self.execute_action(Action::OpenSettings),
+            "self_update" => self.open_update_check_modal(),
             "quit" => self.execute_action(Action::Quit),
             _ => {}
         }
@@ -1875,7 +3507,18 @@ impl App {
         }
     }
 
+    fn sync_active_cockpit_pane_for_selection(&mut self) {
+        if self.cockpit.editing_pane == 1 {
+            self.sync_cockpit_pane2_for_selection();
+        } else {
+            self.sync_cockpit_inspector_for_selection();
+        }
+    }
+
     fn sync_cockpit_inspector_for_selection(&mut self) {
+        if self.cockpit.editing_pane == 1 {
+            return;
+        }
         let filtered = filter_projects(&self.projects, &self.cockpit.search_query);
         let Some(proj) = filtered
             .get(
@@ -1888,7 +3531,7 @@ impl App {
             return;
         };
 
-        if let Some((installed_h, preset_name, _)) =
+        if let Some((installed_h, preset_name, extra_args)) =
             resolve_default_harness_for_project(&proj.path, &self.config, &self.installed_harnesses)
         {
             if let Some(h_idx) = self
@@ -1904,11 +3547,77 @@ impl App {
                     .position(|p| p.name.eq_ignore_ascii_case(&preset_name))
                     .unwrap_or(0);
                 self.cockpit.selected_preset_idx = p_idx;
+                self.cockpit.custom_args = if extra_args.is_empty() {
+                    None
+                } else {
+                    Some(extra_args)
+                };
             }
         }
     }
 
-    fn launch_selected_cockpit_project(&mut self) -> Result<()> {
+    fn sync_pane2_harness_for_path(&mut self, path: &std::path::Path) {
+        if let Some((installed_h, preset_name, extra_args)) =
+            resolve_default_harness_for_project(path, &self.config, &self.installed_harnesses)
+        {
+            if let Some(h_idx) = self
+                .installed_harnesses
+                .iter()
+                .position(|h| h.def.id == installed_h.def.id)
+            {
+                self.cockpit.pane2.harness_idx = Some(h_idx);
+                let p_idx = installed_h
+                    .def
+                    .all_presets()
+                    .iter()
+                    .position(|p| p.name.eq_ignore_ascii_case(&preset_name))
+                    .unwrap_or(0);
+                self.cockpit.pane2.preset_idx = p_idx;
+                self.cockpit.pane2.custom_args = if extra_args.is_empty() {
+                    None
+                } else {
+                    Some(extra_args)
+                };
+            }
+        }
+    }
+
+    fn sync_cockpit_pane2_for_selection(&mut self) {
+        let Some(proj) = self.selected_cockpit_project_clone() else {
+            return;
+        };
+        self.cockpit.pane2.project_dir = Some(proj.path.clone());
+        self.sync_pane2_harness_for_path(&proj.path);
+    }
+
+    fn resolve_harness_command(
+        &self,
+        harness_idx: usize,
+        preset_idx: usize,
+        custom_args: Option<&[String]>,
+    ) -> (String, String, Vec<String>) {
+        let harness_id = self
+            .installed_harnesses
+            .get(harness_idx)
+            .map(|h| h.def.id.clone())
+            .unwrap_or_else(|| "shell".to_string());
+        if let Some(custom) = custom_args {
+            (harness_id, "Custom".to_string(), custom.to_vec())
+        } else {
+            let p_name = self
+                .installed_harnesses
+                .get(harness_idx)
+                .and_then(|h| {
+                    let all = h.def.all_presets();
+                    all.get(preset_idx % all.len().max(1))
+                        .map(|p| p.name.clone())
+                })
+                .unwrap_or_else(|| "Default".to_string());
+            (harness_id, p_name, vec![])
+        }
+    }
+
+    fn resolve_cockpit_launch_specs(&self) -> Result<CockpitLaunchSpecs> {
         let filtered = filter_projects(&self.projects, &self.cockpit.search_query);
         let selected_entry = filtered
             .get(
@@ -1917,78 +3626,940 @@ impl App {
                     .min(filtered.len().saturating_sub(1)),
             )
             .copied();
-        if let Some(entry) = selected_entry {
-            if entry.missing {
-                anyhow::bail!(
-                    "Directory missing ({}): press C to recreate, E to relink, or D to remove",
-                    entry.path.display()
-                );
+
+        let p1_path = if self.cockpit.editing_pane == 1 {
+            if let Some(locked) = &self.cockpit.pane1_locked_dir {
+                locked.clone()
+            } else {
+                selected_entry.map(|p| p.path.clone()).unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                })
             }
+        } else {
+            if let Some(entry) = selected_entry {
+                if entry.missing {
+                    anyhow::bail!(
+                        "Directory missing ({}): press C to recreate, E to relink, or D to remove",
+                        entry.path.display()
+                    );
+                }
+            }
+            selected_entry
+                .map(|p| p.path.clone())
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        };
+
+        if !p1_path.is_dir() {
+            anyhow::bail!(
+                "Directory missing ({}): press C to recreate, E to relink, or D to remove",
+                p1_path.display()
+            );
         }
-        let proj_path = selected_entry
-            .map(|p| p.path.clone())
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-        let harness_id = self
-            .installed_harnesses
-            .get(self.cockpit.selected_harness_idx)
-            .map(|h| h.def.id.clone())
-            .unwrap_or_else(|| "shell".to_string());
-        let preset_name = self
-            .installed_harnesses
-            .get(self.cockpit.selected_harness_idx)
-            .and_then(|h| {
-                h.def
-                    .all_presets()
-                    .get(self.cockpit.selected_preset_idx)
-                    .map(|p| p.name.clone())
-            })
-            .unwrap_or_else(|| "Default".to_string());
-
-        self.config.record_recent_project(&proj_path);
-        self.config
-            .remember_project_harness(&proj_path, &harness_id, &preset_name, vec![]);
-        let _ = self.config.save(&self.paths);
+        let (h1_id, p1_preset, p1_extra) = self.resolve_harness_command(
+            self.cockpit.selected_harness_idx,
+            self.cockpit.selected_preset_idx,
+            self.cockpit.custom_args.as_deref(),
+        );
+        let pane1 = SessionSpecSnapshot {
+            title: SessionPool::project_label(&p1_path),
+            project_dir: p1_path.clone(),
+            harness_id: h1_id.clone(),
+            preset_name: p1_preset.clone(),
+            extra_args: p1_extra.clone(),
+        };
 
         let recipe = self.cockpit.selected_recipe();
-        let primary_id =
-            self.spawn_project_session(&proj_path, &harness_id, &preset_name, vec![])?;
-
-        let root = match recipe {
-            LayoutRecipe::Solo => LayoutNode::Leaf {
-                session_id: primary_id.clone(),
-            },
-            LayoutRecipe::TwinAgents => {
-                let sec =
-                    self.spawn_project_session(&proj_path, &harness_id, &preset_name, vec![])?;
-                LayoutNode::Split {
-                    direction: SplitDirection::Vertical,
-                    ratio: 50,
-                    first: Box::new(LayoutNode::Leaf {
-                        session_id: primary_id.clone(),
-                    }),
-                    second: Box::new(LayoutNode::Leaf { session_id: sec }),
+        let pane2 = match recipe {
+            LayoutRecipe::Solo => None,
+            LayoutRecipe::TwinAgents | LayoutRecipe::AgentPlusUtility => {
+                let ratio = self.cockpit.split_ratio.clamp(20, 80);
+                let direction = self.cockpit.split_direction;
+                let p2_path = self
+                    .cockpit
+                    .pane2
+                    .project_dir
+                    .clone()
+                    .unwrap_or_else(|| p1_path.clone());
+                if !p2_path.is_dir() {
+                    anyhow::bail!(
+                        "Pane 2 directory missing ({}): update Pane 2 WD or press X to reset",
+                        p2_path.display()
+                    );
                 }
-            }
-            LayoutRecipe::AgentPlusUtility => {
-                let util_harness = self.default_utility_harness_id();
-                let sec =
-                    self.spawn_project_session(&proj_path, &util_harness, "Default", vec![])?;
-                LayoutNode::Split {
-                    direction: SplitDirection::Vertical,
-                    ratio: 70,
-                    first: Box::new(LayoutNode::Leaf {
-                        session_id: primary_id.clone(),
-                    }),
-                    second: Box::new(LayoutNode::Leaf { session_id: sec }),
-                }
+                let (h2_id, p2_preset, p2_extra) =
+                    if let Some(h2_idx) = self.cockpit.pane2.harness_idx {
+                        self.resolve_harness_command(
+                            h2_idx,
+                            self.cockpit.pane2.preset_idx,
+                            self.cockpit.pane2.custom_args.as_deref(),
+                        )
+                    } else if recipe == LayoutRecipe::TwinAgents {
+                        (
+                            h1_id,
+                            p1_preset,
+                            self.cockpit.pane2.custom_args.clone().unwrap_or(p1_extra),
+                        )
+                    } else {
+                        (
+                            self.default_utility_harness_id(),
+                            "Default".to_string(),
+                            self.cockpit.pane2.custom_args.clone().unwrap_or_default(),
+                        )
+                    };
+                Some((
+                    direction,
+                    ratio,
+                    SessionSpecSnapshot {
+                        title: SessionPool::project_label(&p2_path),
+                        project_dir: p2_path,
+                        harness_id: h2_id,
+                        preset_name: p2_preset,
+                        extra_args: p2_extra,
+                    },
+                ))
             }
         };
+
+        Ok((pane1, pane2))
+    }
+
+    fn build_cockpit_workspace_snapshot(&self, name: &str) -> Result<WorkspaceSnapshot> {
+        let (pane1, pane2_opt) = self.resolve_cockpit_launch_specs()?;
+        let (sessions, root, tab_title) = if let Some((direction, ratio, pane2)) = pane2_opt {
+            let title = if normalize_project_key(&pane1.project_dir)
+                .eq_ignore_ascii_case(&normalize_project_key(&pane2.project_dir))
+            {
+                pane1.title.clone()
+            } else {
+                format!("{} + {}", pane1.title, pane2.title)
+            };
+            (
+                vec![pane1, pane2],
+                SnapshotNode::Split {
+                    direction,
+                    ratio,
+                    first: Box::new(SnapshotNode::Leaf { session_idx: 0 }),
+                    second: Box::new(SnapshotNode::Leaf { session_idx: 1 }),
+                },
+                title,
+            )
+        } else {
+            let title = pane1.title.clone();
+            (vec![pane1], SnapshotNode::Leaf { session_idx: 0 }, title)
+        };
+
+        Ok(WorkspaceSnapshot {
+            name: name.to_string(),
+            active_tab_idx: 0,
+            tabs: vec![TabSnapshot {
+                title: tab_title,
+                root,
+                focused_session_idx: 0,
+            }],
+            parked_session_indices: vec![],
+            sessions,
+        })
+    }
+
+    pub fn save_cockpit_config_as_workspace(&mut self, name: &str) -> Result<()> {
+        let snap = self.build_cockpit_workspace_snapshot(name)?;
+        WorkspaceManager::save_snapshot_as_named(&self.paths, &snap)
+    }
+
+    fn open_split_with_project_modal(&mut self, direction: SplitDirection) {
+        self.modal = Some(ActiveModal::SplitWithProject(Box::new(
+            SplitWithProjectState {
+                direction,
+                ..Default::default()
+            },
+        )));
+    }
+
+    fn handle_split_with_project_key(
+        &mut self,
+        split: &mut SplitWithProjectState,
+        key: KeyEvent,
+    ) -> bool {
+        if key.kind != KeyEventKind::Press && !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            return true;
+        }
+        let len = self.projects.len();
+        match key.code {
+            KeyCode::Esc => return false,
+            KeyCode::Tab => {
+                split.direction = match split.direction {
+                    SplitDirection::Vertical => SplitDirection::Horizontal,
+                    SplitDirection::Horizontal => SplitDirection::Vertical,
+                };
+            }
+            KeyCode::Up => {
+                split.custom_dir = None;
+                split.project_idx = split.project_idx.saturating_sub(1);
+                self.sync_split_modal_harness(split);
+            }
+            KeyCode::Down => {
+                split.custom_dir = None;
+                if split.project_idx + 1 < len {
+                    split.project_idx += 1;
+                    self.sync_split_modal_harness(split);
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Right => {
+                if !self.installed_harnesses.is_empty() {
+                    split.harness_idx = (split.harness_idx + 1) % self.installed_harnesses.len();
+                    split.preset_idx = 0;
+                }
+            }
+            KeyCode::Left => {
+                if !self.installed_harnesses.is_empty() {
+                    split.harness_idx = split
+                        .harness_idx
+                        .checked_sub(1)
+                        .unwrap_or(self.installed_harnesses.len() - 1);
+                    split.preset_idx = 0;
+                }
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                if let Some(h) = self.installed_harnesses.get(split.harness_idx) {
+                    let count = h.def.all_presets().len().max(1);
+                    split.preset_idx = (split.preset_idx + 1) % count;
+                }
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') => {
+                let seed = split
+                    .custom_dir
+                    .clone()
+                    .or_else(|| self.projects.get(split.project_idx).map(|p| p.path.clone()))
+                    .unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                    });
+                self.modal = Some(ActiveModal::DirectoryPicker(Box::new(
+                    DirectoryPickerState::open(
+                        "Pick Working Directory for Split Pane",
+                        &seed,
+                        DirectoryPickerTarget::SplitModalBrowseDir {
+                            direction: split.direction,
+                            harness_idx: split.harness_idx,
+                            preset_idx: split.preset_idx,
+                        },
+                    ),
+                )));
+                return false;
+            }
+            KeyCode::Enter => {
+                let target_dir = split
+                    .custom_dir
+                    .clone()
+                    .or_else(|| self.projects.get(split.project_idx).map(|p| p.path.clone()));
+                let Some(dir) = target_dir else {
+                    split.status_msg =
+                        Some("No directory selected; press [B] to browse.".to_string());
+                    return true;
+                };
+                if !dir.is_dir() {
+                    split.status_msg = Some(format!("Directory does not exist: {}", dir.display()));
+                    return true;
+                }
+                let (h_id, p_name, extra) =
+                    self.resolve_harness_command(split.harness_idx, split.preset_idx, None);
+                if let Err(err) = self.split_focused_pane_with_project(
+                    split.direction,
+                    dir,
+                    &h_id,
+                    &p_name,
+                    extra,
+                ) {
+                    split.status_msg = Some(format!("Split failed: {}", err));
+                    return true;
+                }
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn sync_split_modal_harness(&self, split: &mut SplitWithProjectState) {
+        let Some(proj) = self.projects.get(split.project_idx) else {
+            return;
+        };
+        if let Some((installed_h, preset_name, _)) =
+            resolve_default_harness_for_project(&proj.path, &self.config, &self.installed_harnesses)
+        {
+            if let Some(h_idx) = self
+                .installed_harnesses
+                .iter()
+                .position(|h| h.def.id == installed_h.def.id)
+            {
+                split.harness_idx = h_idx;
+                split.preset_idx = installed_h
+                    .def
+                    .all_presets()
+                    .iter()
+                    .position(|p| p.name.eq_ignore_ascii_case(&preset_name))
+                    .unwrap_or(0);
+            }
+        }
+    }
+
+    fn split_focused_pane_with_project(
+        &mut self,
+        direction: SplitDirection,
+        dir: PathBuf,
+        harness_id: &str,
+        preset_name: &str,
+        extra_args: Vec<String>,
+    ) -> Result<()> {
+        self.config.record_recent_project(&dir);
+        self.config
+            .remember_project_harness(&dir, harness_id, preset_name, extra_args.clone());
+        let _ = self.config.save(&self.paths);
+        self.projects = discover_projects(&self.config);
+
+        let new_id = self.spawn_project_session(&dir, harness_id, preset_name, extra_args)?;
+        if let Some(tab) = self.workspaces.active_tab_mut() {
+            let focused_id = tab.focused_session_id.clone();
+            if !tab
+                .root
+                .split_leaf(&focused_id, direction, 50, new_id.clone())
+            {
+                tab.root = LayoutNode::Leaf {
+                    session_id: new_id.clone(),
+                };
+            }
+            tab.focused_session_id = new_id;
+        } else {
+            let tab_id = self.workspaces.allocate_tab_id();
+            self.workspaces.tabs.push(Tab {
+                id: tab_id,
+                title: SessionPool::project_label(&dir),
+                root: LayoutNode::Leaf {
+                    session_id: new_id.clone(),
+                },
+                focused_session_id: new_id,
+            });
+            self.workspaces.active_tab_idx = self.workspaces.tabs.len() - 1;
+        }
+        self.workspace_ui.sidebar_focused = false;
+        self.screen = AppScreen::Workspace;
+        self.sync_pane_sizes();
+        self.persist_last_session();
+        self.workspace_ui.toast = Some(format!(
+            "Split with {} ({})",
+            SessionPool::project_label(&dir),
+            harness_id
+        ));
+        Ok(())
+    }
+
+    fn handle_workspaces_launcher_key(
+        &mut self,
+        ws: &mut WorkspacesLauncherState,
+        key: KeyEvent,
+    ) -> bool {
+        if ws.saving_cockpit {
+            match key.code {
+                KeyCode::Esc => {
+                    ws.saving_cockpit = false;
+                    ws.save_name_input.clear();
+                    ws.status_msg = None;
+                }
+                KeyCode::Backspace => {
+                    ws.save_name_input.pop();
+                }
+                KeyCode::Char(c) => {
+                    ws.save_name_input.push(c);
+                }
+                KeyCode::Enter => {
+                    let name = ws.save_name_input.trim().to_string();
+                    if name.is_empty() {
+                        ws.status_msg = Some("Enter a workspace name first.".to_string());
+                    } else {
+                        let save_res = if self.screen == AppScreen::Workspace
+                            && !self.workspaces.tabs.is_empty()
+                        {
+                            self.workspaces
+                                .save_named_workspace(&self.paths, &name, &self.pool)
+                        } else {
+                            self.save_cockpit_config_as_workspace(&name)
+                        };
+                        match save_res {
+                            Ok(()) => {
+                                ws.saving_cockpit = false;
+                                ws.save_name_input.clear();
+                                ws.status_msg = Some(format!("Saved workspace '{}'", name));
+                            }
+                            Err(err) => {
+                                ws.status_msg = Some(format!("Save failed: {}", err));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if key.kind != KeyEventKind::Press && !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            return true;
+        }
+
+        let entries = build_launcher_entries(&self.workspaces, &self.paths);
+        match key.code {
+            KeyCode::Esc => return false,
+            KeyCode::Up => {
+                ws.selected_idx = ws.selected_idx.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                if ws.selected_idx + 1 < entries.len() {
+                    ws.selected_idx += 1;
+                }
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                self.open_workspace_wizard(true);
+                return false;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                ws.saving_cockpit = true;
+                ws.save_name_input.clear();
+                ws.status_msg = None;
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                if let Some(LauncherEntry::Named { slug, snap }) = entries.get(ws.selected_idx) {
+                    if let Err(err) = WorkspaceManager::delete_named_workspace(&self.paths, slug) {
+                        ws.status_msg = Some(format!("Delete failed: {}", err));
+                    } else {
+                        ws.selected_idx = ws.selected_idx.saturating_sub(1);
+                        ws.status_msg = Some(format!("Deleted workspace '{}'", snap.name));
+                    }
+                } else {
+                    ws.status_msg =
+                        Some("Only saved named workspaces can be deleted here.".to_string());
+                }
+            }
+            KeyCode::Char('m') | KeyCode::Char('M') => match entries.get(ws.selected_idx) {
+                Some(LauncherEntry::LastSession(snap))
+                | Some(LauncherEntry::Named { snap, .. }) => {
+                    match self.apply_snapshot(snap.clone(), true) {
+                        Ok(()) => return false,
+                        Err(err) => ws.status_msg = Some(format!("Merge failed: {}", err)),
+                    }
+                }
+                _ => {
+                    ws.status_msg = Some("Select a saved workspace to merge.".to_string());
+                }
+            },
+            KeyCode::Enter => match entries.get(ws.selected_idx) {
+                Some(LauncherEntry::ActiveTabs { .. }) => {
+                    self.screen = AppScreen::Workspace;
+                    self.sync_pane_sizes();
+                    return false;
+                }
+                Some(LauncherEntry::LastSession(snap))
+                | Some(LauncherEntry::Named { snap, .. }) => {
+                    match self.apply_snapshot(snap.clone(), false) {
+                        Ok(()) => return false,
+                        Err(err) => ws.status_msg = Some(format!("Launch failed: {}", err)),
+                    }
+                }
+                None => {
+                    ws.status_msg = Some(
+                        "No saved workspace yet; press [N] to save current setup.".to_string(),
+                    );
+                }
+            },
+            _ => {}
+        }
+        true
+    }
+
+    pub fn open_workspace_wizard(&mut self, return_to_launcher: bool) {
+        let mut wiz = WorkspaceWizardState::new(return_to_launcher);
+        self.seed_workspace_wizard_panes(&mut wiz);
+        self.modal = Some(ActiveModal::WorkspaceWizard(Box::new(wiz)));
+    }
+
+    fn seed_workspace_wizard_panes(&self, wiz: &mut WorkspaceWizardState) {
+        let mut default_dirs = Vec::new();
+        if let Some(selected) = self.selected_cockpit_project_clone() {
+            default_dirs.push(selected.path);
+        }
+        for p in &self.projects {
+            let key = normalize_project_key(&p.path);
+            if !p.missing
+                && !default_dirs
+                    .iter()
+                    .any(|d| normalize_project_key(d).eq_ignore_ascii_case(&key))
+            {
+                default_dirs.push(p.path.clone());
+            }
+        }
+        let had_count = wiz.panes.len();
+        wiz.ensure_pane_count(&default_dirs, self.cockpit.selected_harness_idx);
+        for idx in had_count..wiz.panes.len() {
+            self.sync_wizard_pane_harness(wiz, idx);
+        }
+        self.sync_wizard_project_cursor(wiz);
+    }
+
+    fn assign_wizard_pane_from_project_list(
+        &self,
+        wiz: &mut WorkspaceWizardState,
+        pane_idx: usize,
+    ) {
+        if let Some(proj) = self.projects.get(wiz.project_list_idx) {
+            if let Some(pane) = wiz.panes.get_mut(pane_idx) {
+                pane.project_dir = Some(proj.path.clone());
+            }
+            self.sync_wizard_pane_harness(wiz, pane_idx);
+        }
+    }
+
+    fn sync_wizard_project_cursor(&self, wiz: &mut WorkspaceWizardState) {
+        let Some(target) = wiz
+            .panes
+            .get(wiz.active_pane)
+            .and_then(|p| p.project_dir.as_ref())
+        else {
+            return;
+        };
+        let key = normalize_project_key(target);
+        if let Some(idx) = self
+            .projects
+            .iter()
+            .position(|p| normalize_project_key(&p.path).eq_ignore_ascii_case(&key))
+        {
+            wiz.project_list_idx = idx;
+        }
+    }
+
+    fn sync_wizard_pane_harness(&self, wiz: &mut WorkspaceWizardState, pane_idx: usize) {
+        let Some(pane) = wiz.panes.get_mut(pane_idx) else {
+            return;
+        };
+        let Some(dir) = pane.project_dir.as_deref() else {
+            return;
+        };
+        let Some((installed_h, preset_name, extra_args)) =
+            resolve_default_harness_for_project(dir, &self.config, &self.installed_harnesses)
+        else {
+            return;
+        };
+        if let Some(h_idx) = self
+            .installed_harnesses
+            .iter()
+            .position(|h| h.def.id == installed_h.def.id)
+        {
+            pane.harness_idx = h_idx;
+            pane.preset_idx = installed_h
+                .def
+                .all_presets()
+                .iter()
+                .position(|p| p.name.eq_ignore_ascii_case(&preset_name))
+                .unwrap_or(0);
+            if pane.extra_args_input.is_empty() && !extra_args.is_empty() {
+                pane.extra_args_input = extra_args.join(" ");
+            }
+        }
+    }
+
+    fn close_workspace_wizard(&mut self, return_to_launcher: bool, status_msg: Option<String>) {
+        if return_to_launcher {
+            self.modal = Some(ActiveModal::WorkspacesLauncher(Box::new(
+                WorkspacesLauncherState {
+                    status_msg,
+                    ..Default::default()
+                },
+            )));
+        } else if let Some(msg) = status_msg {
+            if self.screen == AppScreen::Cockpit {
+                self.cockpit.status_msg = Some(msg);
+            } else {
+                self.workspace_ui.toast = Some(msg);
+            }
+        }
+    }
+
+    fn handle_workspace_wizard_key(
+        &mut self,
+        wiz: &mut WorkspaceWizardState,
+        key: KeyEvent,
+    ) -> bool {
+        match wiz.step {
+            WorkspaceWizardStep::Name => self.handle_wizard_name_key(wiz, key),
+            WorkspaceWizardStep::Layout => self.handle_wizard_layout_key(wiz, key),
+            WorkspaceWizardStep::Panes => self.handle_wizard_panes_key(wiz, key),
+            WorkspaceWizardStep::Review => self.handle_wizard_review_key(wiz, key),
+        }
+    }
+
+    fn handle_wizard_name_key(&mut self, wiz: &mut WorkspaceWizardState, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => {
+                self.close_workspace_wizard(wiz.return_to_launcher, None);
+                false
+            }
+            KeyCode::Backspace => {
+                wiz.name_input.pop();
+                true
+            }
+            KeyCode::Char(c) => {
+                wiz.name_input.push(c);
+                wiz.status_msg = None;
+                true
+            }
+            KeyCode::Enter => {
+                if wiz.name_input.trim().is_empty() {
+                    wiz.status_msg = Some("Enter a workspace name first.".to_string());
+                } else {
+                    wiz.step = WorkspaceWizardStep::Layout;
+                    wiz.status_msg = None;
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn handle_wizard_layout_key(&mut self, wiz: &mut WorkspaceWizardState, key: KeyEvent) -> bool {
+        if key.kind != KeyEventKind::Press && !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            return true;
+        }
+        let len = WizardLayoutTemplate::all().len();
+        match key.code {
+            KeyCode::Esc => {
+                self.close_workspace_wizard(wiz.return_to_launcher, None);
+                return false;
+            }
+            KeyCode::Backspace => {
+                wiz.step = WorkspaceWizardStep::Name;
+                wiz.status_msg = None;
+            }
+            KeyCode::Up => {
+                wiz.layout_idx = wiz.layout_idx.checked_sub(1).unwrap_or(len - 1);
+            }
+            KeyCode::Down => {
+                wiz.layout_idx = (wiz.layout_idx + 1) % len;
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') if wiz.selected_layout().supports_ratio() => {
+                wiz.split_ratio = (wiz.split_ratio + 5).min(80);
+            }
+            KeyCode::Char('-') | KeyCode::Char('_') if wiz.selected_layout().supports_ratio() => {
+                wiz.split_ratio = wiz.split_ratio.saturating_sub(5).max(20);
+            }
+            KeyCode::Char('v') | KeyCode::Char('V') => {
+                if wiz.selected_layout() == WizardLayoutTemplate::SplitVertical {
+                    wiz.layout_idx = 2;
+                } else if wiz.selected_layout() == WizardLayoutTemplate::SplitHorizontal {
+                    wiz.layout_idx = 1;
+                }
+            }
+            KeyCode::Enter => {
+                self.seed_workspace_wizard_panes(wiz);
+                wiz.step = WorkspaceWizardStep::Panes;
+                wiz.status_msg = None;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_wizard_panes_key(&mut self, wiz: &mut WorkspaceWizardState, key: KeyEvent) -> bool {
+        let pane_idx = wiz.active_pane.min(wiz.panes.len().saturating_sub(1));
+        if wiz.editing_extra_args {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    wiz.editing_extra_args = false;
+                }
+                KeyCode::Backspace => {
+                    if let Some(pane) = wiz.panes.get_mut(pane_idx) {
+                        pane.extra_args_input.pop();
+                    }
+                }
+                KeyCode::Char(c) => {
+                    if let Some(pane) = wiz.panes.get_mut(pane_idx) {
+                        pane.extra_args_input.push(c);
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if key.kind != KeyEventKind::Press && !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            return true;
+        }
+
+        let pane_count = wiz.panes.len().max(1);
+        match key.code {
+            KeyCode::Esc => {
+                self.close_workspace_wizard(wiz.return_to_launcher, None);
+                return false;
+            }
+            KeyCode::Backspace => {
+                wiz.step = WorkspaceWizardStep::Layout;
+                wiz.status_msg = None;
+            }
+            KeyCode::Tab => {
+                wiz.active_pane = (pane_idx + 1) % pane_count;
+                self.sync_wizard_project_cursor(wiz);
+                wiz.status_msg = None;
+            }
+            KeyCode::BackTab => {
+                wiz.active_pane = pane_idx.checked_sub(1).unwrap_or(pane_count - 1);
+                self.sync_wizard_project_cursor(wiz);
+                wiz.status_msg = None;
+            }
+            KeyCode::Char(c @ '1'..='4') => {
+                let target = (c as usize) - ('1' as usize);
+                if target < pane_count {
+                    wiz.active_pane = target;
+                    self.sync_wizard_project_cursor(wiz);
+                    wiz.status_msg = None;
+                }
+            }
+            KeyCode::Up => {
+                wiz.project_list_idx = wiz.project_list_idx.saturating_sub(1);
+                self.assign_wizard_pane_from_project_list(wiz, pane_idx);
+            }
+            KeyCode::Down => {
+                if wiz.project_list_idx + 1 < self.projects.len() {
+                    wiz.project_list_idx += 1;
+                    self.assign_wizard_pane_from_project_list(wiz, pane_idx);
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Right => {
+                if !self.installed_harnesses.is_empty() {
+                    if let Some(pane) = wiz.panes.get_mut(pane_idx) {
+                        pane.harness_idx = (pane.harness_idx + 1) % self.installed_harnesses.len();
+                        pane.preset_idx = 0;
+                    }
+                }
+            }
+            KeyCode::Left => {
+                if !self.installed_harnesses.is_empty() {
+                    if let Some(pane) = wiz.panes.get_mut(pane_idx) {
+                        pane.harness_idx = pane
+                            .harness_idx
+                            .checked_sub(1)
+                            .unwrap_or(self.installed_harnesses.len() - 1);
+                        pane.preset_idx = 0;
+                    }
+                }
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                if let Some(pane) = wiz.panes.get_mut(pane_idx) {
+                    if let Some(h) = self.installed_harnesses.get(pane.harness_idx) {
+                        let count = h.def.all_presets().len().max(1);
+                        pane.preset_idx = (pane.preset_idx + 1) % count;
+                    }
+                }
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                wiz.editing_extra_args = true;
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') => {
+                let seed = wiz
+                    .panes
+                    .get(pane_idx)
+                    .and_then(|p| p.project_dir.clone())
+                    .filter(|p| p.is_dir())
+                    .or_else(|| self.config.parent_folders.first().cloned())
+                    .unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                    });
+                self.modal = Some(ActiveModal::DirectoryPicker(Box::new(
+                    DirectoryPickerState::open(
+                        format!("Select WD for Pane {}", pane_idx + 1),
+                        &seed,
+                        DirectoryPickerTarget::WorkspaceWizardBrowseDir(Box::new(wiz.clone())),
+                    ),
+                )));
+                return false;
+            }
+            KeyCode::Enter => {
+                wiz.step = WorkspaceWizardStep::Review;
+                wiz.status_msg = None;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_wizard_review_key(&mut self, wiz: &mut WorkspaceWizardState, key: KeyEvent) -> bool {
+        if key.kind != KeyEventKind::Press {
+            return true;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.close_workspace_wizard(wiz.return_to_launcher, None);
+                false
+            }
+            KeyCode::Backspace => {
+                wiz.step = WorkspaceWizardStep::Panes;
+                wiz.status_msg = None;
+                true
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => match self.build_snapshot_from_wizard(wiz) {
+                Ok(snap) => match WorkspaceManager::save_snapshot_as_named(&self.paths, &snap) {
+                    Ok(()) => {
+                        self.close_workspace_wizard(
+                            wiz.return_to_launcher,
+                            Some(format!("Saved workspace '{}'", snap.name)),
+                        );
+                        false
+                    }
+                    Err(err) => {
+                        wiz.status_msg = Some(format!("Save failed: {}", err));
+                        true
+                    }
+                },
+                Err(err) => {
+                    wiz.status_msg = Some(err.to_string());
+                    true
+                }
+            },
+            KeyCode::Enter => match self.build_snapshot_from_wizard(wiz) {
+                Ok(snap) => {
+                    if let Err(err) = WorkspaceManager::save_snapshot_as_named(&self.paths, &snap) {
+                        wiz.status_msg = Some(format!("Save failed: {}", err));
+                        return true;
+                    }
+                    match self.apply_snapshot(snap, false) {
+                        Ok(()) => false,
+                        Err(err) => {
+                            wiz.status_msg = Some(format!("Launch failed: {}", err));
+                            true
+                        }
+                    }
+                }
+                Err(err) => {
+                    wiz.status_msg = Some(err.to_string());
+                    true
+                }
+            },
+            _ => true,
+        }
+    }
+
+    fn build_snapshot_from_wizard(&self, wiz: &WorkspaceWizardState) -> Result<WorkspaceSnapshot> {
+        let name = wiz.name_input.trim().to_string();
+        if name.is_empty() {
+            anyhow::bail!("Workspace name cannot be empty.");
+        }
+        let layout = wiz.selected_layout();
+        let mut sessions = Vec::with_capacity(wiz.panes.len());
+        for (idx, pane) in wiz.panes.iter().enumerate() {
+            let Some(dir) = &pane.project_dir else {
+                anyhow::bail!("Pane {} has no Working Directory configured.", idx + 1);
+            };
+            if !dir.is_dir() {
+                anyhow::bail!(
+                    "Pane {} directory does not exist: {}",
+                    idx + 1,
+                    dir.display()
+                );
+            }
+            let (h_id, p_name, _) =
+                self.resolve_harness_command(pane.harness_idx, pane.preset_idx, None);
+            let extra = crate::harness::split_shell_args(&pane.extra_args_input);
+            sessions.push(SessionSpecSnapshot {
+                title: SessionPool::project_label(dir),
+                project_dir: dir.clone(),
+                harness_id: h_id,
+                preset_name: p_name,
+                extra_args: extra,
+            });
+        }
+        let tab_title = if sessions.len() == 1 {
+            sessions[0].title.clone()
+        } else {
+            name.clone()
+        };
+        Ok(WorkspaceSnapshot {
+            name,
+            active_tab_idx: 0,
+            tabs: vec![TabSnapshot {
+                title: tab_title,
+                root: layout.build_snapshot_root(wiz.split_ratio),
+                focused_session_idx: 0,
+            }],
+            parked_session_indices: vec![],
+            sessions,
+        })
+    }
+
+    fn launch_selected_cockpit_project(&mut self) -> Result<()> {
+        let (pane1, pane2_opt) = self.resolve_cockpit_launch_specs()?;
+
+        self.config.record_recent_project(&pane1.project_dir);
+        self.config.remember_project_harness(
+            &pane1.project_dir,
+            &pane1.harness_id,
+            &pane1.preset_name,
+            pane1.extra_args.clone(),
+        );
+        if let Some((_, _, pane2)) = &pane2_opt {
+            self.config.record_recent_project(&pane2.project_dir);
+            self.config.remember_project_harness(
+                &pane2.project_dir,
+                &pane2.harness_id,
+                &pane2.preset_name,
+                pane2.extra_args.clone(),
+            );
+        }
+        let _ = self.config.save(&self.paths);
+        self.projects = discover_projects(&self.config);
+
+        let primary_id = self.spawn_project_session(
+            &pane1.project_dir,
+            &pane1.harness_id,
+            &pane1.preset_name,
+            pane1.extra_args,
+        )?;
+
+        let (root, tab_title) = if let Some((direction, ratio, pane2)) = pane2_opt {
+            let sec = self.spawn_project_session(
+                &pane2.project_dir,
+                &pane2.harness_id,
+                &pane2.preset_name,
+                pane2.extra_args,
+            )?;
+            let title = if normalize_project_key(&pane1.project_dir)
+                .eq_ignore_ascii_case(&normalize_project_key(&pane2.project_dir))
+            {
+                pane1.title
+            } else {
+                format!("{} + {}", pane1.title, pane2.title)
+            };
+            (
+                LayoutNode::Split {
+                    direction,
+                    ratio,
+                    first: Box::new(LayoutNode::Leaf {
+                        session_id: primary_id.clone(),
+                    }),
+                    second: Box::new(LayoutNode::Leaf { session_id: sec }),
+                },
+                title,
+            )
+        } else {
+            (
+                LayoutNode::Leaf {
+                    session_id: primary_id.clone(),
+                },
+                pane1.title,
+            )
+        };
+
+        self.cockpit.editing_pane = 0;
+        self.cockpit.pane1_locked_dir = None;
 
         let tab_id = self.workspaces.allocate_tab_id();
         self.workspaces.tabs.push(Tab {
             id: tab_id,
-            title: SessionPool::project_label(&proj_path),
+            title: tab_title,
             root,
             focused_session_id: primary_id,
         });
@@ -2278,6 +4849,46 @@ impl App {
         }
         self.sync_pane_sizes();
         self.persist_last_session();
+        Ok(())
+    }
+
+    pub fn open_directory_in_new_tab(&mut self, dir: PathBuf) -> Result<()> {
+        if !dir.is_dir() {
+            anyhow::bail!("Directory does not exist: {}", dir.display());
+        }
+        let cleaned = PathBuf::from(clean_display_path(&dir));
+        self.config.record_recent_project(&cleaned);
+        let _ = self.config.save(&self.paths);
+        self.projects = discover_projects(&self.config);
+
+        let (harness_id, preset_name, extra_args) = if let Some((h, preset, args)) =
+            resolve_default_harness_for_project(&cleaned, &self.config, &self.installed_harnesses)
+        {
+            (h.def.id.clone(), preset, args)
+        } else {
+            (
+                self.default_utility_harness_id(),
+                "Default".to_string(),
+                vec![],
+            )
+        };
+
+        let id = self.spawn_project_session(&cleaned, &harness_id, &preset_name, extra_args)?;
+        let tab_id = self.workspaces.allocate_tab_id();
+        self.workspaces.tabs.push(Tab {
+            id: tab_id,
+            title: SessionPool::project_label(&cleaned),
+            root: LayoutNode::Leaf {
+                session_id: id.clone(),
+            },
+            focused_session_id: id,
+        });
+        self.workspaces.active_tab_idx = self.workspaces.tabs.len() - 1;
+        self.workspace_ui.sidebar_focused = false;
+        self.screen = AppScreen::Workspace;
+        self.sync_pane_sizes();
+        self.persist_last_session();
+        self.workspace_ui.toast = Some(format!("Opened WD: {}", cleaned.display()));
         Ok(())
     }
 

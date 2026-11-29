@@ -1,5 +1,7 @@
 use crate::theme::ResolvedTheme;
 use crate::ui::centered_rect;
+use crate::ui::workspace_wizard::WorkspaceWizardState;
+use crate::workspace::SplitDirection;
 use anyhow::Result;
 use directories::BaseDirs;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -22,11 +24,34 @@ pub enum DirectoryPickerFocus {
 pub enum DirectoryPickerTarget {
     OnboardingParentFolder,
     OnboardingPinnedPath,
-    SettingsAddParentFolder,
-    SettingsAddPinnedPath,
-    SettingsRelinkParentFolder(usize),
-    SettingsRelinkPinnedPath(usize),
+    ManageAddParentFolder {
+        return_to_settings: bool,
+    },
+    ManageAddPinnedPath {
+        return_to_settings: bool,
+    },
+    ManageRelinkParentFolder {
+        idx: usize,
+        return_to_settings: bool,
+    },
+    ManageRelinkPinnedPath {
+        idx: usize,
+        return_to_settings: bool,
+    },
+    ManageRelinkRecentPath {
+        idx: usize,
+        return_to_settings: bool,
+    },
     CockpitRelinkProject(PathBuf),
+    CockpitOpenFolder,
+    CockpitSetPane2Dir,
+    WorkspaceOpenFolder,
+    SplitModalBrowseDir {
+        direction: SplitDirection,
+        harness_idx: usize,
+        preset_idx: usize,
+    },
+    WorkspaceWizardBrowseDir(Box<WorkspaceWizardState>),
     NewProjectParent,
 }
 
@@ -360,7 +385,7 @@ pub fn list_available_drives() -> Vec<PathBuf> {
     }
 }
 
-fn clean_display_path(path: &Path) -> String {
+pub fn clean_display_path(path: &Path) -> String {
     path.to_string_lossy().replace("\\\\?\\", "")
 }
 

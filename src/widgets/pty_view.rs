@@ -22,7 +22,8 @@ impl<'a> Widget for PtyView<'a> {
         let max_rows = area.height.min(screen_rows);
         let max_cols = area.width.min(screen_cols);
         let cursor = self.screen.cursor_position();
-        let show_cursor = self.focused && !self.screen.hide_cursor();
+        let show_cursor =
+            self.focused && !self.screen.hide_cursor() && self.screen.scrollback() == 0;
 
         // Fill pane background first so unfilled margins stay clean.
         for y in area.y..area.y + area.height {
@@ -66,7 +67,7 @@ impl<'a> Widget for PtyView<'a> {
                 }
 
                 let sym = cell.contents();
-                target.set_symbol(if sym.is_empty() { " " } else { &sym });
+                target.set_symbol(if sym.is_empty() { " " } else { sym });
                 target.set_style(style);
             }
         }
@@ -249,5 +250,48 @@ mod tests {
         };
         let seq = mouse_event_to_pty_bytes(click, pane, vt100::MouseProtocolMode::Press).unwrap();
         assert_eq!(seq, b"\x1b[<0;3;2M");
+    }
+
+    #[test]
+    fn test_pty_view_scrollback_renders_history_and_hides_cursor() {
+        let mut parser = vt100::Parser::new(6, 20, 200);
+        for i in 1..=40 {
+            parser.process(format!("row-{:02}\r\n", i).as_bytes());
+        }
+        parser.screen_mut().set_scrollback(10);
+        assert_eq!(parser.screen().scrollback(), 10);
+
+        let backend = TestBackend::new(20, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.size();
+                let view = PtyView {
+                    screen: parser.screen(),
+                    focused: true,
+                    fallback_bg: Color::Rgb(10, 15, 30),
+                    fallback_fg: Color::Rgb(248, 250, 252),
+                };
+                frame.render_widget(view, area);
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..6 {
+            for x in 0..20 {
+                rendered.push_str(buf.get(x, y).symbol());
+            }
+            rendered.push('\n');
+        }
+        assert!(rendered.contains("row-26") || rendered.contains("row-27"));
+        assert!(!rendered.contains("row-40"));
+
+        // Live cursor is hidden when viewing scrollback history
+        for y in 0..6 {
+            for x in 0..20 {
+                assert!(!buf.get(x, y).modifier.contains(Modifier::REVERSED));
+            }
+        }
     }
 }

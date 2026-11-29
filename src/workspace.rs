@@ -1,7 +1,7 @@
 use crate::config::{write_atomic, AppPaths};
 use crate::session::SessionPool;
 use anyhow::{Context, Result};
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,8 +29,16 @@ impl LayoutRecipe {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Solo => "Solo (100%)",
-            Self::TwinAgents => "Twin Agents (50/50)",
-            Self::AgentPlusUtility => "Agent + Utility (70/30)",
+            Self::TwinAgents => "Twin Agents",
+            Self::AgentPlusUtility => "Agent + Utility",
+        }
+    }
+
+    pub fn default_ratio(&self) -> u16 {
+        match self {
+            Self::Solo => 100,
+            Self::TwinAgents => 50,
+            Self::AgentPlusUtility => 70,
         }
     }
 }
@@ -63,19 +71,36 @@ impl LayoutNode {
                 second,
             } => {
                 let pct = (*ratio).clamp(15, 85);
-                let dir = match direction {
-                    SplitDirection::Vertical => Direction::Horizontal,
-                    SplitDirection::Horizontal => Direction::Vertical,
+                let (first_rect, second_rect) = match direction {
+                    SplitDirection::Vertical => {
+                        if area.width <= 1 {
+                            (area, Rect::new(area.x, area.y, 0, area.height))
+                        } else {
+                            let first_w = ((u32::from(area.width) * u32::from(pct)) / 100) as u16;
+                            let first_w = first_w.clamp(1, area.width - 1);
+                            let second_w = area.width - first_w;
+                            (
+                                Rect::new(area.x, area.y, first_w, area.height),
+                                Rect::new(area.x + first_w, area.y, second_w, area.height),
+                            )
+                        }
+                    }
+                    SplitDirection::Horizontal => {
+                        if area.height <= 1 {
+                            (area, Rect::new(area.x, area.y, area.width, 0))
+                        } else {
+                            let first_h = ((u32::from(area.height) * u32::from(pct)) / 100) as u16;
+                            let first_h = first_h.clamp(1, area.height - 1);
+                            let second_h = area.height - first_h;
+                            (
+                                Rect::new(area.x, area.y, area.width, first_h),
+                                Rect::new(area.x, area.y + first_h, area.width, second_h),
+                            )
+                        }
+                    }
                 };
-                let chunks = Layout::default()
-                    .direction(dir)
-                    .constraints([
-                        Constraint::Percentage(pct),
-                        Constraint::Percentage(100 - pct),
-                    ])
-                    .split(area);
-                let mut out = first.compute_rects(chunks[0]);
-                out.extend(second.compute_rects(chunks[1]));
+                let mut out = first.compute_rects(first_rect);
+                out.extend(second.compute_rects(second_rect));
                 out
             }
         }
@@ -147,6 +172,43 @@ impl LayoutNode {
                 let mut ids = first.session_ids();
                 ids.extend(second.session_ids());
                 ids
+            }
+        }
+    }
+
+    pub fn contains_session(&self, target_id: &str) -> bool {
+        match self {
+            Self::Leaf { session_id } => session_id == target_id,
+            Self::Split { first, second, .. } => {
+                first.contains_session(target_id) || second.contains_session(target_id)
+            }
+        }
+    }
+
+    pub fn resize_pane(&mut self, target_session_id: &str, delta: i16) -> Option<u16> {
+        match self {
+            Self::Leaf { .. } => None,
+            Self::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if let Some(pct) = first.resize_pane(target_session_id, delta) {
+                    return Some(pct);
+                }
+                if let Some(pct) = second.resize_pane(target_session_id, delta) {
+                    return Some(pct);
+                }
+                if first.contains_session(target_session_id) {
+                    *ratio = (*ratio as i16 + delta).clamp(20, 80) as u16;
+                    return Some(*ratio);
+                }
+                if second.contains_session(target_session_id) {
+                    *ratio = (*ratio as i16 - delta).clamp(20, 80) as u16;
+                    return Some(100 - *ratio);
+                }
+                None
             }
         }
     }
@@ -397,13 +459,17 @@ impl WorkspaceManager {
         name: &str,
         pool: &SessionPool,
     ) -> Result<()> {
-        let slug = slugify_workspace_name(name);
-        let file = paths.workspaces_dir.join(format!("{}.toml", slug));
         let snap = self.to_snapshot(name, pool);
-        let serialized = toml::to_string_pretty(&snap)?;
-        write_atomic(&file, &serialized)?;
+        Self::save_snapshot_as_named(paths, &snap)?;
         self.active_workspace_name = Some(name.to_string());
         Ok(())
+    }
+
+    pub fn save_snapshot_as_named(paths: &AppPaths, snap: &WorkspaceSnapshot) -> Result<()> {
+        let slug = slugify_workspace_name(&snap.name);
+        let file = paths.workspaces_dir.join(format!("{}.toml", slug));
+        let serialized = toml::to_string_pretty(snap)?;
+        write_atomic(&file, &serialized)
     }
 
     pub fn list_named_workspaces(paths: &AppPaths) -> Vec<(String, PathBuf, WorkspaceSnapshot)> {
@@ -423,7 +489,12 @@ impl WorkspaceManager {
                 }
             }
         }
-        out.sort_by(|a, b| a.2.name.cmp(&b.2.name));
+        out.sort_by(|a, b| {
+            a.2.name
+                .to_ascii_lowercase()
+                .cmp(&b.2.name.to_ascii_lowercase())
+                .then_with(|| a.2.name.cmp(&b.2.name))
+        });
         out
     }
 
@@ -534,6 +605,106 @@ mod tests {
 
         assert!(root.remove_leaf("s-1"));
         assert_eq!(root.session_ids(), vec!["s-2".to_string()]);
+    }
+
+    #[test]
+    fn test_layout_tree_resize_pane_clamps_and_targets_nearest_split() {
+        let mut leaf = LayoutNode::Leaf {
+            session_id: "s-only".to_string(),
+        };
+        assert_eq!(leaf.resize_pane("s-only", 5), None);
+
+        let mut root = LayoutNode::Leaf {
+            session_id: "s-1".to_string(),
+        };
+        assert!(root.split_leaf("s-1", SplitDirection::Vertical, 50, "s-2".to_string()));
+
+        assert_eq!(root.resize_pane("s-1", 5), Some(55));
+        assert_eq!(root.resize_pane("s-2", 5), Some(50));
+        assert_eq!(root.resize_pane("s-2", 5), Some(55));
+
+        for _ in 0..10 {
+            root.resize_pane("s-1", 5);
+        }
+        assert_eq!(root.resize_pane("s-1", 5), Some(80));
+        for _ in 0..15 {
+            root.resize_pane("s-1", -5);
+        }
+        assert_eq!(root.resize_pane("s-1", -5), Some(20));
+
+        // Nested split: resizing inner leaf must target inner split even at clamp bounds.
+        assert!(root.split_leaf("s-2", SplitDirection::Horizontal, 50, "s-3".to_string()));
+        assert_eq!(root.resize_pane("s-2", 5), Some(55));
+        for _ in 0..10 {
+            root.resize_pane("s-2", 5);
+        }
+        assert_eq!(root.resize_pane("s-2", 5), Some(80));
+        if let LayoutNode::Split { ratio, .. } = &root {
+            assert_eq!(*ratio, 20);
+        } else {
+            panic!("expected outer split");
+        }
+    }
+
+    #[test]
+    fn test_compute_rects_respects_20_80_and_80_20_bias_vertical_and_horizontal() {
+        let area = Rect::new(0, 0, 100, 40);
+
+        let v_20 = LayoutNode::Split {
+            direction: SplitDirection::Vertical,
+            ratio: 20,
+            first: Box::new(LayoutNode::Leaf {
+                session_id: "p1".to_string(),
+            }),
+            second: Box::new(LayoutNode::Leaf {
+                session_id: "p2".to_string(),
+            }),
+        };
+        let rects = v_20.compute_rects(area);
+        assert_eq!(rects[0].1, Rect::new(0, 0, 20, 40));
+        assert_eq!(rects[1].1, Rect::new(20, 0, 80, 40));
+
+        let v_80 = LayoutNode::Split {
+            direction: SplitDirection::Vertical,
+            ratio: 80,
+            first: Box::new(LayoutNode::Leaf {
+                session_id: "p1".to_string(),
+            }),
+            second: Box::new(LayoutNode::Leaf {
+                session_id: "p2".to_string(),
+            }),
+        };
+        let rects = v_80.compute_rects(area);
+        assert_eq!(rects[0].1, Rect::new(0, 0, 80, 40));
+        assert_eq!(rects[1].1, Rect::new(80, 0, 20, 40));
+
+        let h_20 = LayoutNode::Split {
+            direction: SplitDirection::Horizontal,
+            ratio: 20,
+            first: Box::new(LayoutNode::Leaf {
+                session_id: "p1".to_string(),
+            }),
+            second: Box::new(LayoutNode::Leaf {
+                session_id: "p2".to_string(),
+            }),
+        };
+        let rects = h_20.compute_rects(area);
+        assert_eq!(rects[0].1, Rect::new(0, 0, 100, 8));
+        assert_eq!(rects[1].1, Rect::new(0, 8, 100, 32));
+
+        let h_80 = LayoutNode::Split {
+            direction: SplitDirection::Horizontal,
+            ratio: 80,
+            first: Box::new(LayoutNode::Leaf {
+                session_id: "p1".to_string(),
+            }),
+            second: Box::new(LayoutNode::Leaf {
+                session_id: "p2".to_string(),
+            }),
+        };
+        let rects = h_80.compute_rects(area);
+        assert_eq!(rects[0].1, Rect::new(0, 0, 100, 32));
+        assert_eq!(rects[1].1, Rect::new(0, 32, 100, 8));
     }
 
     #[test]

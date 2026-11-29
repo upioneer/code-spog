@@ -81,8 +81,11 @@ impl HarnessRegistry {
         if paths.harnesses_file.exists() {
             let raw = fs::read_to_string(&paths.harnesses_file)
                 .with_context(|| format!("Failed to read {}", paths.harnesses_file.display()))?;
-            let parsed: Self = toml::from_str(&raw)
+            let mut parsed: Self = toml::from_str(&raw)
                 .with_context(|| format!("Failed to parse {}", paths.harnesses_file.display()))?;
+            if parsed.merge_curated_schemas() {
+                let _ = parsed.save(paths);
+            }
             return Ok(parsed);
         }
         let defaults = Self::default();
@@ -99,6 +102,61 @@ impl HarnessRegistry {
         self.harnesses
             .iter()
             .find(|h| h.id.eq_ignore_ascii_case(id))
+    }
+
+    pub fn find_mut(&mut self, id: &str) -> Option<&mut HarnessDef> {
+        self.harnesses
+            .iter_mut()
+            .find(|h| h.id.eq_ignore_ascii_case(id))
+    }
+
+    /// Merges newly curated `flag_schema` options into an existing `harnesses.toml`
+    /// without overwriting any user `saved_presets`.
+    pub fn merge_curated_schemas(&mut self) -> bool {
+        let mut changed = false;
+        for curated in curated_harnesses() {
+            if let Some(existing) = self.find_mut(&curated.id) {
+                if existing.id.eq_ignore_ascii_case("agy")
+                    && existing.display_name == "Antigravity (agy)"
+                {
+                    existing.display_name = curated.display_name.clone();
+                    changed = true;
+                }
+                for opt in curated.flag_schema {
+                    if !existing.flag_schema.iter().any(|f| f.flag == opt.flag) {
+                        existing.flag_schema.push(opt);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn upsert_saved_preset(&mut self, harness_id: &str, preset: ArgumentPreset) -> bool {
+        let Some(def) = self.find_mut(harness_id) else {
+            return false;
+        };
+        if let Some(slot) = def
+            .saved_presets
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&preset.name))
+        {
+            *slot = preset;
+        } else {
+            def.saved_presets.push(preset);
+        }
+        true
+    }
+
+    pub fn delete_saved_preset(&mut self, harness_id: &str, preset_name: &str) -> bool {
+        let Some(def) = self.find_mut(harness_id) else {
+            return false;
+        };
+        let before = def.saved_presets.len();
+        def.saved_presets
+            .retain(|p| !p.name.eq_ignore_ascii_case(preset_name));
+        def.saved_presets.len() != before
     }
 }
 
@@ -148,6 +206,18 @@ pub fn curated_harnesses() -> Vec<HarnessDef> {
                     default_value: None,
                 },
                 FlagOption {
+                    flag: "--mini".to_string(),
+                    label: "Minimal interface".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
+                },
+                FlagOption {
+                    flag: "--fork".to_string(),
+                    label: "Fork session on continue".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
+                },
+                FlagOption {
                     flag: "--model".to_string(),
                     label: "Provider/Model".to_string(),
                     kind: FlagKind::Value,
@@ -163,7 +233,7 @@ pub fn curated_harnesses() -> Vec<HarnessDef> {
         },
         HarnessDef {
             id: "agy".to_string(),
-            display_name: "Antigravity (agy)".to_string(),
+            display_name: "Antigravity".to_string(),
             cmd: "agy".to_string(),
             paste_template: "@{path}".to_string(),
             is_shell: false,
@@ -198,13 +268,19 @@ pub fn curated_harnesses() -> Vec<HarnessDef> {
             flag_schema: vec![
                 FlagOption {
                     flag: "--continue".to_string(),
-                    label: "Continue most recent".to_string(),
+                    label: "Continue most recent (-c)".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
+                },
+                FlagOption {
+                    flag: "--dangerously-skip-permissions".to_string(),
+                    label: "Skip all permission prompts".to_string(),
                     kind: FlagKind::Bool,
                     default_value: None,
                 },
                 FlagOption {
                     flag: "--mode".to_string(),
-                    label: "Execution mode".to_string(),
+                    label: "Execution mode (plan|auto|accept-edits)".to_string(),
                     kind: FlagKind::Value,
                     default_value: Some("plan".to_string()),
                 },
@@ -216,9 +292,15 @@ pub fn curated_harnesses() -> Vec<HarnessDef> {
                 },
                 FlagOption {
                     flag: "--effort".to_string(),
-                    label: "Reasoning effort".to_string(),
+                    label: "Reasoning effort (low|medium|high|xhigh|max)".to_string(),
                     kind: FlagKind::Value,
                     default_value: Some("high".to_string()),
+                },
+                FlagOption {
+                    flag: "--sandbox".to_string(),
+                    label: "Run with terminal sandbox".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
                 },
             ],
         },
@@ -252,6 +334,12 @@ pub fn curated_harnesses() -> Vec<HarnessDef> {
             ],
             saved_presets: vec![],
             flag_schema: vec![
+                FlagOption {
+                    flag: "resume --last".to_string(),
+                    label: "Resume previous session".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
+                },
                 FlagOption {
                     flag: "--model".to_string(),
                     label: "Model ID".to_string(),
@@ -302,8 +390,20 @@ pub fn curated_harnesses() -> Vec<HarnessDef> {
             saved_presets: vec![],
             flag_schema: vec![
                 FlagOption {
+                    flag: "--resume".to_string(),
+                    label: "Resume session (latest|index)".to_string(),
+                    kind: FlagKind::Value,
+                    default_value: Some("latest".to_string()),
+                },
+                FlagOption {
+                    flag: "--yolo".to_string(),
+                    label: "Auto approve all (-y)".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
+                },
+                FlagOption {
                     flag: "--approval-mode".to_string(),
-                    label: "Approval mode".to_string(),
+                    label: "Approval mode (default|auto_edit|yolo|plan)".to_string(),
                     kind: FlagKind::Value,
                     default_value: Some("plan".to_string()),
                 },
@@ -314,8 +414,8 @@ pub fn curated_harnesses() -> Vec<HarnessDef> {
                     default_value: None,
                 },
                 FlagOption {
-                    flag: "--yolo".to_string(),
-                    label: "Auto approve all".to_string(),
+                    flag: "--sandbox".to_string(),
+                    label: "Run in sandbox".to_string(),
                     kind: FlagKind::Bool,
                     default_value: None,
                 },
@@ -345,7 +445,32 @@ pub fn curated_harnesses() -> Vec<HarnessDef> {
                 },
             ],
             saved_presets: vec![],
-            flag_schema: vec![],
+            flag_schema: vec![
+                FlagOption {
+                    flag: "--continue".to_string(),
+                    label: "Continue most recent (-c)".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
+                },
+                FlagOption {
+                    flag: "--dangerously-skip-permissions".to_string(),
+                    label: "Skip permission prompts".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
+                },
+                FlagOption {
+                    flag: "--permission-mode".to_string(),
+                    label: "Permission mode".to_string(),
+                    kind: FlagKind::Value,
+                    default_value: Some("plan".to_string()),
+                },
+                FlagOption {
+                    flag: "--model".to_string(),
+                    label: "Model".to_string(),
+                    kind: FlagKind::Value,
+                    default_value: None,
+                },
+            ],
         },
         HarnessDef {
             id: "codex".to_string(),
@@ -366,7 +491,20 @@ pub fn curated_harnesses() -> Vec<HarnessDef> {
                 },
             ],
             saved_presets: vec![],
-            flag_schema: vec![],
+            flag_schema: vec![
+                FlagOption {
+                    flag: "resume --last".to_string(),
+                    label: "Resume last session".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
+                },
+                FlagOption {
+                    flag: "--model".to_string(),
+                    label: "Model".to_string(),
+                    kind: FlagKind::Value,
+                    default_value: None,
+                },
+            ],
         },
         HarnessDef {
             id: "pwsh".to_string(),
@@ -611,6 +749,43 @@ pub fn format_paste_path(harness: Option<&HarnessDef>, path: &Path) -> String {
     template.replace("{path}", &path_str)
 }
 
+/// Splits a shell-style argument string into tokens while respecting single and double quotes.
+pub fn split_shell_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => {
+                current.push(ch);
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    args.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        args.push(current);
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,5 +868,20 @@ mod tests {
 
         let formatted = format_paste_path(Some(&h2.def), Path::new("C:/clips/a.png"));
         assert_eq!(formatted, "@C:/clips/a.png");
+    }
+
+    #[test]
+    fn test_agy_display_name_clean_and_migrates_legacy_toml() {
+        let mut reg = HarnessRegistry::default();
+        assert_eq!(reg.find("agy").unwrap().display_name, "Antigravity");
+
+        reg.find_mut("agy").unwrap().display_name = "Antigravity (agy)".to_string();
+        assert!(reg.merge_curated_schemas());
+        assert_eq!(reg.find("agy").unwrap().display_name, "Antigravity");
+
+        // Custom user display names are preserved.
+        reg.find_mut("agy").unwrap().display_name = "My AGY".to_string();
+        reg.merge_curated_schemas();
+        assert_eq!(reg.find("agy").unwrap().display_name, "My AGY");
     }
 }

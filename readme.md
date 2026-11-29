@@ -13,21 +13,21 @@ The Single Pane of Glass for CLI Coding Agents.
 
 Code SPOG (`code-spog` and `spog`) is a Windows first (ConPTY), cross platform native Rust terminal multiplexer built specifically for CLI agentic coding workflows. It eliminates multi terminal setup friction and reboot recovery pain while maintaining visual, theme, and lockfile synergy with `code-scaffold`.
 
-![Code SPOG Demo](project_details/changelog/v0.1.0/demo.gif)
+![Code SPOG Demo](project_details/changelog/v0.2.0/demo.gif)
 
-## Key Features (v0.1.0)
+## Key Features (v0.2.0)
 
-* **First Run Onboarding**: Guided setup for parent project folders, pinned paths, installed harness detection, keymap preset, and `code-scaffold` theme carry over.
-* **Launch Cockpit**: Fuzzy project discovery grouped by Pinned, Recent, and Parent Folders, paired with an inspector displaying git branch status, `.skills/.lockfile.json` badge, Layout Recipes (`Solo`, `Twin Agents`, `Agent + Utility`), Harness selection, and Argument Presets.
-* **Hybrid Directory Picker & Missing Path Flagging**: Interactive folder browser paired with a free form copy/paste path bar (terminal bracketed paste and `Ctrl+V`), quote stripping, `~` expansion, nearest existing ancestor snapping, inline creation, and `[MISSING]` flagging across Cockpit, Settings, and resumed sessions.
-* **Embedded ConPTY / PTY Multiplexer**: Live terminal sessions backed by `portable-pty` and `vt100`, with automatic Windows ConPTY `ESC[6n` / `ESC[c` responses, multi tab workspaces, vertical and horizontal splits, clickable `[x]` and middle click tab closing, clean exit auto close, and a detached session pool.
-* **Unified Sessions & Workspaces Sidebar**: Open by default for first run discoverability and persisted across restarts in `config.toml`, listing all active or parked sessions alongside `Last Session` and named workspaces with load, merge, park, and kill actions.
-* **Atomic Persistence**: Crash and reboot safe atomic writes (`last_session.toml`, `config.toml`, `harnesses.toml`, and `workspaces/*.toml`).
-* **Smart Clipboard & Media Extraction**: Extracts clipboard image bitmaps into timestamped PNGs (or forwards copied file paths) formatted with each harness's `paste_template`, with configurable Global Scratch vs Project Local `.spog_clips/` storage and TTL cleanup.
-* **Greenfield `Ctrl+N` Handoff**: Creates new project directories and integrates directly with `code-scaffold` (including optional automatic binary download) before handing off cleanly to your chosen coding harness.
-* **Standalone + Cohesive Theme Engine**: Ships all 27 `code-scaffold` RGB themes plus derived multiplexer tokens, and automatically carries over your active `code-scaffold` theme and custom palettes when installed.
+* **Six Step Onboarding & Interactive Quick Guide (`[?]`)**: Guided first run wizard with CLI PATH setup (`[P]`), theme RGB gradient hero logo, parent folders, pinned paths, default harness selection, keymap and theme preview, and a trackable `[ ]` / `[x]` Quick Guide reference reopenable anytime from Cockpit or Settings.
+* **Launch Cockpit & Compartmentalized Split Inspector**: Fuzzy project discovery grouped by Pinned, capped Recent (`5` by default, configurable `0` to `20`), and full path Parent Folder sections, paired with bordered cards for Split Layout (`20/80` to `80/20` in `5` percent steps, Vertical or Horizontal via `[V]`), active pane click or `[Tab]` editing, `.skills/.lockfile.json` badges, and Next Steps guidance.
+* **Four Step Create Workspace Wizard (`Ctrl+W`)**: Create and save `1` to `4` pane multi project workspaces directly from Cockpit using templates (`Solo`, `Split Vertical`, `Split Horizontal`, `Three Pane Main Left`, `Four Pane Grid`) with per pane directories, harnesses, presets, extra CLI args, and clickable pane tabs.
+* **Interactive Argument Builder (`[A]`) & Custom Presets**: Toggle curated flags, key value flags, and extra arguments per harness and persist custom presets in `harnesses.toml`.
+* **Low Friction Working Directories Manager (`[F]`) & `[B]` Picker**: Three tab manager (`Parent Folders`, `Pinned WDs`, `Recent WDs`), free form paste bar (`Ctrl+V`), `spog <DIR>` positional launch, inline creation, `[MISSING]` repair or relink, `[D]` / `Delete` removal, and `Ctrl+X` clear all recents.
+* **Embedded ConPTY / PTY Multiplexer & Scrollback**: Live terminal sessions backed by `portable-pty` and `vt100` `0.16`, deterministic split geometry, live pane resizing (`]` / `[`), mouse wheel and `Shift+PageUp` / `Shift+PageDown` / `Shift+End` scrollback with `[SCROLL +N]` indicator, clickable `[x]` and middle click tab closing, `[Save WS]` top bar button, and clean exit auto close.
+* **Unified Sessions & Workspaces Sidebar**: Open by default and persisted across restarts in `config.toml`, listing active or parked sessions alongside `Last Session` and named workspaces with load, merge, save (`S`), park, and kill actions.
+* **In Place OTA Self Updater (`--update` / `[U]`) & Dual Binary Parity**: GitHub release checks (`--check`, `--dry-run`), interactive self update progress modal, and atomic sibling `code-spog` / `spog` synchronization.
+* **Smart Clipboard, Greenfield `Ctrl+N` & Cohesive Theme Engine**: PNG bitmap extraction with `paste_template` formatting and TTL cleanup, `code-scaffold` greenfield launch handoff, and all `27` built in RGB themes plus `code-scaffold` theme sync.
 
-![Code SPOG Onboarding](project_details/changelog/v0.1.0/demo_splash.png)
+![Code SPOG Onboarding](project_details/changelog/v0.2.0/demo_splash.png)
 
 ## Supported Release Targets (5 Target Matrix)
 
@@ -59,9 +59,12 @@ Aligned with `code-scaffold`, GitHub Actions compiles both `code-spog` and `spog
 | :--- | :--- | :--- | :--- |
 | Split Vertical | `\|` or `\` | `Alt+\` |  |
 | Split Horizontal | `_` or `-` | `Alt+-` |  |
+| Resize Focused Pane (`5%`) | `]` / `>` / `+` and `[` / `<` | `Alt+]` / `Alt+=` and `Alt+[` |  |
+| Save Workspace | `w` | `Alt+W` | Click `[Save WS]` on top bar / Sidebar `S` |
+| Scroll History | `Shift+PageUp` / `PageDown` / `End` | `Shift+PageUp` / `PageDown` / `End` | Mouse wheel over pane |
 | New Tab | `c` or `t` | `Ctrl+Shift+T` | Click `[+]` on top bar |
 | Close Pane | `x` | `Ctrl+Shift+X` | Auto closes on clean exit (`0`) |
-| Close Tab | `X` | `Alt+W` | Click `[x]` or middle click tab |
+| Close Tab | `X` |  | Click `[x]` or middle click tab |
 | Jump Tab `1..9` | `1..9` | `Alt+1..9` | Click tab label |
 | Toggle Sidebar | `s` | `Ctrl+Shift+S` | Click `[Sidebar]` / `[=Sidebar]` |
 | Smart Paste | `v` | `Ctrl+Shift+V` | Terminal bracketed paste |
@@ -77,7 +80,8 @@ Aligned with `code-scaffold`, GitHub Actions compiles both `code-spog` and `spog
 | Language | Rust (Edition 2021) |
 | Async Runtime | Tokio + Futures |
 | Terminal UI | Ratatui 0.26 + Crossterm 0.27 |
-| Embedded PTY | `portable-pty` 0.9 + `vt100` 0.15 |
+| Embedded PTY | `portable-pty` 0.9 + `vt100` 0.16 |
+| Self Updater | `self_update` 0.39 (rustls) |
 | Clipboard & PNG | `arboard` + `image` |
 | Serialization | `serde` + `toml` + `serde_json` |
 | HTTP / TLS | `reqwest` (rustls) |
@@ -91,10 +95,12 @@ Aligned with `code-scaffold`, GitHub Actions compiles both `code-spog` and `spog
 ### Build and Run
 
 ```powershell
-cargo build --release
+.\project_details\playbooks\build_binaries.ps1 -Profile all
 .\target\release\code-spog.exe
 # or launch via the short binary alias:
 .\target\release\spog.exe
+# or open any directory directly:
+spog .
 ```
 
 ### Verify Hygiene, Tests, and Dual Binary Parity
@@ -103,8 +109,13 @@ cargo build --release
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
-.\project_details\playbooks\verify_binaries.ps1 -Profile release
+.\project_details\playbooks\verify_binaries.ps1 -Profile all
 ```
+
+## Roadmap & Changelog
+
+* See [roadmap.md](project_details/roadmap.md) for upcoming `v0.3.0` (`code-scaffold` two way handoffs and cross harness context priming) and `v0.4.0` / `v0.5.0` (Agent Chat Room, Agent Boss orchestrator, safety guardrails, and Telegram group bridge).
+* See [v0.2.0 Changelog](project_details/changelog/v0.2.0/readme.md) and [v0.1.0 Changelog](project_details/changelog/v0.1.0/readme.md) for versioned release notes and captures.
 
 ## Installed Agent Skills
 

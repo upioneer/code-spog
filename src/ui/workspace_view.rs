@@ -32,7 +32,9 @@ pub struct WorkspaceUiState {
     pub tab_close_rects: Vec<(usize, Rect)>,
     pub sidebar_button_rect: Option<Rect>,
     pub new_tab_button_rect: Option<Rect>,
+    pub save_ws_button_rect: Option<Rect>,
     pub cockpit_button_rect: Option<Rect>,
+    pub update_button_rect: Option<Rect>,
     pub sidebar_area: Option<Rect>,
 }
 
@@ -42,6 +44,7 @@ pub struct WorkspaceRenderCtx<'a> {
     pub keybinds: &'a KeybindEngine,
     pub paths: &'a AppPaths,
     pub show_bottom_bar: bool,
+    pub update_available: Option<&'a str>,
     pub theme: &'a ResolvedTheme,
 }
 
@@ -72,7 +75,15 @@ pub fn render_workspace(
         .constraints(constraints)
         .split(area);
 
-    render_top_bar(frame, root[0], workspaces, pool, ui, theme);
+    render_top_bar(
+        frame,
+        root[0],
+        workspaces,
+        pool,
+        ui,
+        ctx.update_available,
+        theme,
+    );
 
     let main_area = root[1];
     let viewport_area = if ui.sidebar_open && main_area.width >= 48 {
@@ -101,6 +112,12 @@ pub fn render_workspace(
 
             let title = if let Some(s) = pool.get(&session_id) {
                 let missing_tag = if s.dir_missing { " [MISSING DIR]" } else { "" };
+                let scroll_offset = s.scrollback_offset();
+                let scroll_tag = if scroll_offset > 0 {
+                    format!(" [SCROLL +{}]", scroll_offset)
+                } else {
+                    String::new()
+                };
                 let exit_hint = match s.status {
                     SessionStatus::Exited(Some(c)) => {
                         format!(" EXITED({}) - Ctrl+Space x to close", c)
@@ -109,11 +126,12 @@ pub fn render_workspace(
                     _ => String::new(),
                 };
                 format!(
-                    " {} [{}] ({}){}{} ",
+                    " {} [{}] ({}){}{}{} ",
                     s.title,
                     s.harness_id,
                     s.status.label(),
                     missing_tag,
+                    scroll_tag,
                     exit_hint
                 )
             } else {
@@ -151,7 +169,7 @@ pub fn render_workspace(
     if show_bottom_bar && root.len() > 2 {
         let mode = keybinds.mode_label();
         let hint = ui.toast.as_deref().unwrap_or(
-            "Ctrl+Space: | SplitV | _ SplitH | c NewTab | x Close | s Sidebar | v Paste | p Palette | k Cockpit | q Quit",
+            "Ctrl+Space: | SplitV | _ SplitH | [/] Resize | c Tab | x Close | w Save | s Side | p Palette | k Cockpit | q Quit",
         );
         let bar = Line::from(vec![
             Span::styled(
@@ -174,6 +192,7 @@ fn render_top_bar(
     workspaces: &WorkspaceManager,
     pool: &SessionPool,
     ui: &mut WorkspaceUiState,
+    update_available: Option<&str>,
     theme: &ResolvedTheme,
 ) {
     ui.tab_rects.clear();
@@ -258,15 +277,41 @@ fn render_top_bar(
             .add_modifier(Modifier::BOLD),
     ));
 
+    let save_label = " [Save WS] ";
+    let save_w = save_label.len() as u16;
+    ui.save_ws_button_rect = Some(Rect::new(cursor_x, area.y, save_w, 1));
+    cursor_x = cursor_x.saturating_add(save_w);
+    spans.push(Span::styled(
+        save_label,
+        Style::default()
+            .fg(theme.base.accent)
+            .add_modifier(Modifier::BOLD),
+    ));
+
     let cockpit_label = " [Cockpit] ";
     let cockpit_w = cockpit_label.len() as u16;
     ui.cockpit_button_rect = Some(Rect::new(cursor_x, area.y, cockpit_w, 1));
+    cursor_x = cursor_x.saturating_add(cockpit_w);
     spans.push(Span::styled(
         cockpit_label,
         Style::default()
             .fg(theme.base.secondary)
             .add_modifier(Modifier::BOLD),
     ));
+
+    if let Some(ver) = update_available {
+        let upd_label = format!(" [Update v{}] ", ver);
+        let upd_w = upd_label.len() as u16;
+        ui.update_button_rect = Some(Rect::new(cursor_x, area.y, upd_w, 1));
+        spans.push(Span::styled(
+            upd_label,
+            Style::default()
+                .fg(theme.mux.status_running)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        ui.update_button_rect = None;
+    }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -340,7 +385,7 @@ fn render_sidebar(
     let ws_list = List::new(ws_items)
         .block(
             Block::default()
-                .title(" Workspaces (Enter: Load, M: Merge) ")
+                .title(" Workspaces (S:Save M:Merge) ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(ws_border))
                 .style(Style::default().bg(theme.mux.sidebar_bg)),

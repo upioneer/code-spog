@@ -1,46 +1,56 @@
 use crate::config::{AppConfig, KeymapPreset};
 use crate::harness::InstalledHarness;
+use crate::path_env::{unix_install_command, PathCheckStatus};
 use crate::theme::{ResolvedTheme, Theme};
+use crate::ui::guide::render_guide_panel;
 use crate::ui::CODE_SPOG_LOGO;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnboardingStep {
+    WelcomePath,
     ParentFolders,
     PinnedPaths,
     DefaultHarness,
     KeymapAndTheme,
+    QuickGuide,
 }
 
 impl OnboardingStep {
     pub fn index(self) -> usize {
         match self {
-            Self::ParentFolders => 0,
-            Self::PinnedPaths => 1,
-            Self::DefaultHarness => 2,
-            Self::KeymapAndTheme => 3,
+            Self::WelcomePath => 0,
+            Self::ParentFolders => 1,
+            Self::PinnedPaths => 2,
+            Self::DefaultHarness => 3,
+            Self::KeymapAndTheme => 4,
+            Self::QuickGuide => 5,
         }
     }
 
     pub fn next(self) -> Option<Self> {
         match self {
+            Self::WelcomePath => Some(Self::ParentFolders),
             Self::ParentFolders => Some(Self::PinnedPaths),
             Self::PinnedPaths => Some(Self::DefaultHarness),
             Self::DefaultHarness => Some(Self::KeymapAndTheme),
-            Self::KeymapAndTheme => None,
+            Self::KeymapAndTheme => Some(Self::QuickGuide),
+            Self::QuickGuide => None,
         }
     }
 
     pub fn prev(self) -> Option<Self> {
         match self {
-            Self::ParentFolders => None,
+            Self::WelcomePath => None,
+            Self::ParentFolders => Some(Self::WelcomePath),
             Self::PinnedPaths => Some(Self::ParentFolders),
             Self::DefaultHarness => Some(Self::PinnedPaths),
             Self::KeymapAndTheme => Some(Self::DefaultHarness),
+            Self::QuickGuide => Some(Self::KeymapAndTheme),
         }
     }
 }
@@ -53,18 +63,22 @@ pub struct OnboardingState {
     pub selected_idx: usize,
     pub harness_idx: usize,
     pub theme_idx: usize,
+    pub guide_idx: usize,
+    pub path_status: PathCheckStatus,
     pub status_msg: Option<String>,
 }
 
 impl Default for OnboardingState {
     fn default() -> Self {
         Self {
-            step: OnboardingStep::ParentFolders,
+            step: OnboardingStep::WelcomePath,
             path_input: String::new(),
             editing: false,
             selected_idx: 0,
             harness_idx: 0,
             theme_idx: 1,
+            guide_idx: 0,
+            path_status: PathCheckStatus::default(),
             status_msg: None,
         }
     }
@@ -92,27 +106,18 @@ pub fn render_onboarding(
         ])
         .split(area);
 
-    // Header logo
-    let logo_lines: Vec<Line<'_>> = CODE_SPOG_LOGO
-        .iter()
-        .map(|l| {
-            Line::from(Span::styled(
-                *l,
-                Style::default()
-                    .fg(theme.base.primary)
-                    .add_modifier(Modifier::BOLD),
-            ))
-        })
-        .collect();
-    let logo = Paragraph::new(logo_lines).alignment(Alignment::Center);
+    // Header logo (1 blank top row, 6 gradient + shadow logo lines, 1 blank bottom row)
+    let logo = Paragraph::new(build_hero_logo_lines(theme)).alignment(Alignment::Center);
     frame.render_widget(logo, chunks[0]);
 
     // Step indicator
     let steps = [
-        "1. Parent Folders",
-        "2. Pinned Paths",
-        "3. Default Harness",
-        "4. Keymap & Theme",
+        "1. CLI & PATH",
+        "2. Folders",
+        "3. Pinned",
+        "4. Harness",
+        "5. Theme",
+        "6. Guide",
     ];
     let mut step_spans = Vec::new();
     for (idx, label) in steps.iter().enumerate() {
@@ -128,7 +133,7 @@ pub fn render_onboarding(
         step_spans.push(Span::styled(format!(" {} ", label), style));
         if idx + 1 < steps.len() {
             step_spans.push(Span::styled(
-                "  >  ",
+                " > ",
                 Style::default().fg(theme.base.secondary),
             ));
         }
@@ -152,6 +157,90 @@ pub fn render_onboarding(
         .style(Style::default().bg(theme.base.bg).fg(theme.base.text));
 
     match state.step {
+        OnboardingStep::WelcomePath => {
+            let inner = body_block.inner(chunks[2]);
+            frame.render_widget(body_block, chunks[2]);
+            let exe_dir_display = state
+                .path_status
+                .exe_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(unknown)".to_string());
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    "Code SPOG lets you run CLI coding agents in split panes across any project directory.",
+                    Style::default().fg(theme.base.text),
+                )),
+                Line::from(vec![
+                    Span::styled(
+                        "Executable Directory: ",
+                        Style::default().fg(theme.base.secondary),
+                    ),
+                    Span::styled(exe_dir_display, Style::default().fg(theme.base.accent)),
+                ]),
+                Line::from(""),
+            ];
+            if state.path_status.in_path {
+                lines.push(Line::from(Span::styled(
+                    "[OK] Code SPOG is detected in your system PATH.",
+                    Style::default()
+                        .fg(theme.mux.status_running)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(
+                    "You can launch 'code-spog' or 'spog' natively from any directory in your terminal (e.g. 'spog .').",
+                ));
+                if state.path_status.added_in_session {
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled(
+                        "Windows User PATH updated! Open a new terminal window for global commands to take effect.",
+                        Style::default().fg(theme.base.primary),
+                    )));
+                }
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "[!] Code SPOG is NOT currently detected in your system PATH.",
+                    Style::default()
+                        .fg(theme.mux.status_waiting)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(
+                    "Adding it lets you type 'code-spog' or 'spog' from any directory in your terminal.",
+                ));
+                lines.push(Line::from(""));
+                if cfg!(windows) {
+                    lines.push(Line::from(Span::styled(
+                        "Press [P] to automatically add this directory to your Windows User PATH.",
+                        Style::default()
+                            .fg(theme.base.primary)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                } else {
+                    let cmd = state
+                        .path_status
+                        .exe_dir
+                        .as_deref()
+                        .map(unix_install_command)
+                        .unwrap_or_else(|| {
+                            "sudo ln -sf \"$(pwd)/code-spog\" \"$(pwd)/spog\" /usr/local/bin/"
+                                .to_string()
+                        });
+                    lines.push(Line::from(format!("On Linux/macOS, run: {}", cmd)));
+                    lines.push(Line::from(Span::styled(
+                        "Press [P] to copy this command to your clipboard.",
+                        Style::default()
+                            .fg(theme.base.primary)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                }
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Press [Enter], [Tab], or [N] to continue setup, or [Esc] to skip to Launch Cockpit.",
+                Style::default().fg(theme.mux.status_running),
+            )));
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
         OnboardingStep::ParentFolders => {
             render_path_step(
                 frame,
@@ -179,13 +268,20 @@ pub fn render_onboarding(
             frame.render_widget(body_block, chunks[2]);
             let parts = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(2), Constraint::Min(4)])
+                .constraints([Constraint::Length(3), Constraint::Min(4)])
                 .split(inner);
 
-            let prompt = Paragraph::new(format!(
-                "Detected {} installed harness(es) on PATH. Select your global default:",
-                installed.len()
-            ))
+            let prompt = Paragraph::new(vec![
+                Line::from(format!(
+                    "Detected {} installed harness(es) on PATH. Pick your default coding agent or shell:",
+                    installed.len()
+                )),
+                Line::from(Span::styled(
+                    "Note: You can rotate harnesses anytime in Cockpit [H] or per-pane in Multi-Project Workspaces.",
+                    Style::default().fg(theme.base.secondary),
+                )),
+            ])
+            .wrap(Wrap { trim: false })
             .style(Style::default().fg(theme.base.text));
             frame.render_widget(prompt, parts[0]);
 
@@ -193,9 +289,8 @@ pub fn render_onboarding(
                 .iter()
                 .map(|h| {
                     ListItem::new(format!(
-                        "{} ({}) [{}]",
+                        "{} [{}]",
                         h.def.display_name,
-                        h.def.id,
                         h.resolved.resolved_path.display()
                     ))
                 })
@@ -266,12 +361,31 @@ pub fn render_onboarding(
                 ]),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "Press Enter to save configuration and enter Launch Cockpit.",
+                    "Tip: Prefix Mode (Ctrl+Space leader) avoids overriding CLI agent shortcuts.",
+                    Style::default().fg(theme.base.secondary),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Press [Enter] for the optional Quick Guide (or [L] / [Esc] to jump straight to Cockpit).",
                     Style::default().fg(theme.mux.status_running),
                 )),
             ];
-            let p = Paragraph::new(lines);
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false });
             frame.render_widget(p, inner);
+        }
+        OnboardingStep::QuickGuide => {
+            let guide_block =
+                body_block.title(" Quick Guide (Optional Deep Dive - Press L to Launch Cockpit) ");
+            let inner = guide_block.inner(chunks[2]);
+            frame.render_widget(guide_block, chunks[2]);
+            render_guide_panel(
+                frame,
+                inner,
+                state.guide_idx,
+                &config.reviewed_guide_topics,
+                theme,
+                true,
+            );
         }
     }
 
@@ -282,15 +396,30 @@ pub fn render_onboarding(
         msg.clone()
     } else {
         match state.step {
+            OnboardingStep::WelcomePath => {
+                if state.path_status.in_path {
+                    "Enter/Tab/N: Continue | Esc: Skip to Cockpit".to_string()
+                } else if cfg!(windows) {
+                    "P: Add to User PATH | Enter/Tab/N: Continue | Esc: Skip to Cockpit".to_string()
+                } else {
+                    "P: Copy Install Command | Enter/Tab/N: Continue | Esc: Skip to Cockpit"
+                        .to_string()
+                }
+            }
             OnboardingStep::ParentFolders | OnboardingStep::PinnedPaths => {
                 "A: Browse / Paste folder | D: Remove selected | Enter/N: Next step | Backspace: Prev | Esc: Skip to Cockpit"
                     .to_string()
             }
             OnboardingStep::DefaultHarness => {
-                "Up/Down: Choose default | Enter/N: Next step | Backspace: Prev".to_string()
+                "Up/Down: Choose default | Enter/N: Next step | Backspace: Prev | Esc: Skip to Cockpit"
+                    .to_string()
             }
             OnboardingStep::KeymapAndTheme => {
-                "K: Toggle Keymap | Left/Right/T: Cycle Theme | S: Toggle Scaffold Sync | Enter: Finish"
+                "K: Keymap | Left/Right/T: Theme | S: Scaffold Sync | Enter: Quick Guide | L/Esc: Launch Cockpit"
+                    .to_string()
+            }
+            OnboardingStep::QuickGuide => {
+                "Up/Down/1-7: Topic | Space: Toggle [x] | Enter: Mark & Next | A: Toggle All | L/Esc: Launch Cockpit | Backspace: Prev"
                     .to_string()
             }
         }
@@ -371,4 +500,135 @@ fn render_path_step(
         ls.select(Some(state.selected_idx.min(items_paths.len() - 1)));
     }
     frame.render_stateful_widget(list, parts[2], &mut ls);
+}
+
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    match (a, b) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => Color::Rgb(
+            (r1 as f32 + (r2 as f32 - r1 as f32) * t).round() as u8,
+            (g1 as f32 + (g2 as f32 - g1 as f32) * t).round() as u8,
+            (b1 as f32 + (b2 as f32 - b1 as f32) * t).round() as u8,
+        ),
+        _ => {
+            if t < 0.5 {
+                a
+            } else {
+                b
+            }
+        }
+    }
+}
+
+fn build_hero_logo_lines(theme: &ResolvedTheme) -> Vec<Line<'static>> {
+    let start = theme.base.primary;
+    let end = if theme.base.primary == theme.base.accent {
+        lerp_color(theme.base.primary, theme.base.text, 0.40)
+    } else {
+        lerp_color(theme.base.accent, theme.base.text, 0.25)
+    };
+    let shadow = lerp_color(theme.base.secondary, theme.base.accent, 0.35);
+    let shadow_style = Style::default().fg(shadow);
+    let row_denom = CODE_SPOG_LOGO.len().saturating_sub(1).max(1) as f32;
+
+    let mut lines = Vec::with_capacity(CODE_SPOG_LOGO.len() + 1);
+    lines.push(Line::from(""));
+
+    for (row_idx, row_str) in CODE_SPOG_LOGO.iter().enumerate() {
+        let chars: Vec<char> = row_str.chars().collect();
+        let col_denom = chars.len().saturating_sub(1).max(1) as f32;
+        let y_t = row_idx as f32 / row_denom;
+
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut space_run = String::new();
+        let mut shadow_run = String::new();
+
+        for (col_idx, ch) in chars.into_iter().enumerate() {
+            match ch {
+                ' ' => {
+                    if !shadow_run.is_empty() {
+                        spans.push(Span::styled(std::mem::take(&mut shadow_run), shadow_style));
+                    }
+                    space_run.push(' ');
+                }
+                '█' => {
+                    if !space_run.is_empty() {
+                        spans.push(Span::raw(std::mem::take(&mut space_run)));
+                    }
+                    if !shadow_run.is_empty() {
+                        spans.push(Span::styled(std::mem::take(&mut shadow_run), shadow_style));
+                    }
+                    let x_t = col_idx as f32 / col_denom;
+                    let mix = (0.78 * x_t + 0.22 * y_t).clamp(0.0, 1.0);
+                    let fg = lerp_color(start, end, mix);
+                    spans.push(Span::styled(
+                        "█",
+                        Style::default().fg(fg).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                '╔' | '╗' | '╚' | '╝' | '═' | '║' => {
+                    if !space_run.is_empty() {
+                        spans.push(Span::raw(std::mem::take(&mut space_run)));
+                    }
+                    shadow_run.push(ch);
+                }
+                other => {
+                    if !space_run.is_empty() {
+                        spans.push(Span::raw(std::mem::take(&mut space_run)));
+                    }
+                    if !shadow_run.is_empty() {
+                        spans.push(Span::styled(std::mem::take(&mut shadow_run), shadow_style));
+                    }
+                    spans.push(Span::styled(other.to_string(), shadow_style));
+                }
+            }
+        }
+        if !shadow_run.is_empty() {
+            spans.push(Span::styled(shadow_run, shadow_style));
+        }
+        if !space_run.is_empty() {
+            spans.push(Span::raw(space_run));
+        }
+
+        lines.push(Line::from(spans));
+    }
+
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{MuxTokenOverrides, ThemeEngine};
+
+    #[test]
+    fn test_hero_logo_applies_theme_gradient_and_distinct_shadow() {
+        for name in ["default", "knicksin5"] {
+            let resolved =
+                ThemeEngine::resolve(Some(name), false, &[], &MuxTokenOverrides::default(), None);
+            let lines = build_hero_logo_lines(&resolved);
+            assert_eq!(lines.len(), 7);
+            assert_eq!(lines[0].width(), 0);
+
+            let row1_spans = &lines[1].spans;
+            let face_colors: Vec<Color> = row1_spans
+                .iter()
+                .filter(|s| s.content == "█")
+                .map(|s| {
+                    assert!(s.style.add_modifier.contains(Modifier::BOLD));
+                    s.style.fg.unwrap()
+                })
+                .collect();
+            assert!(face_colors.len() > 2);
+            assert_ne!(face_colors.first(), face_colors.last());
+
+            let shadow_span = row1_spans
+                .iter()
+                .find(|s| s.content.contains('╗') || s.content.contains('═'))
+                .expect("expected shadow glyph span");
+            assert!(!shadow_span.style.add_modifier.contains(Modifier::BOLD));
+            let shadow_fg = shadow_span.style.fg.unwrap();
+            assert!(!face_colors.contains(&shadow_fg));
+        }
+    }
 }

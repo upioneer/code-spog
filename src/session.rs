@@ -89,7 +89,7 @@ impl PtySession {
             pixel_height: 0,
         })?;
         if let Ok(mut parser) = self.parser.lock() {
-            parser.set_size(rows, cols);
+            parser.screen_mut().set_size(rows, cols);
         }
         self.last_size = (rows, cols);
         Ok(())
@@ -142,6 +142,55 @@ impl PtySession {
             .lock()
             .map(|p| p.screen().application_cursor())
             .unwrap_or(false)
+    }
+
+    pub fn scrollback_offset(&self) -> usize {
+        self.parser
+            .lock()
+            .map(|p| p.screen().scrollback())
+            .unwrap_or(0)
+    }
+
+    pub fn scroll_up(&self, lines: usize) -> usize {
+        if let Ok(mut p) = self.parser.lock() {
+            let cur = p.screen().scrollback();
+            p.screen_mut().set_scrollback(cur.saturating_add(lines));
+            p.screen().scrollback()
+        } else {
+            0
+        }
+    }
+
+    pub fn scroll_down(&self, lines: usize) -> usize {
+        if let Ok(mut p) = self.parser.lock() {
+            let cur = p.screen().scrollback();
+            p.screen_mut().set_scrollback(cur.saturating_sub(lines));
+            p.screen().scrollback()
+        } else {
+            0
+        }
+    }
+
+    pub fn reset_scrollback(&self) {
+        if let Ok(mut p) = self.parser.lock() {
+            if p.screen().scrollback() > 0 {
+                p.screen_mut().set_scrollback(0);
+            }
+        }
+    }
+
+    pub fn mouse_scroll_context(&self) -> (vt100::MouseProtocolMode, bool, bool) {
+        self.parser
+            .lock()
+            .map(|p| {
+                let s = p.screen();
+                (
+                    s.mouse_protocol_mode(),
+                    s.alternate_screen(),
+                    s.application_cursor(),
+                )
+            })
+            .unwrap_or((vt100::MouseProtocolMode::None, false, false))
     }
 }
 

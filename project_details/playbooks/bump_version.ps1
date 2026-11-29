@@ -29,16 +29,10 @@ Write-Host "Updating Cargo.lock..." -ForegroundColor Cyan
 cargo update --workspace
 Write-Host "Updated Cargo.lock" -ForegroundColor Green
 
-Write-Host "Compiling updated binaries..." -ForegroundColor Cyan
-cargo build --bins
+Write-Host "Compiling and parity-verifying dual binaries..." -ForegroundColor Cyan
+& "$PSScriptRoot\build_binaries.ps1" -Profile all
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "Error: cargo build failed." -ForegroundColor Red
-    exit 1
-}
-
-& "$PSScriptRoot\verify_binaries.ps1" -Profile debug
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "Error: Dual-binary parity verification failed." -ForegroundColor Red
+    Write-Host "Error: Dual-binary hot-swap build and parity verification failed." -ForegroundColor Red
     exit 1
 }
 
@@ -62,7 +56,7 @@ if (Test-Path $TapePath) {
             exit 1
         }
         Write-Host "Compiling Linux capture binary via WSL..." -ForegroundColor Cyan
-        $wslRoot = (wsl wslpath -u "$($PWD.Path)").Trim()
+        $wslRoot = (wsl pwd).Trim()
         wsl bash -lc "cd '$wslRoot' && cargo build --target-dir target/wsl --bin code-spog"
         if ($LASTEXITCODE -ne 0) {
             Write-Error "Linux capture build failed in WSL."

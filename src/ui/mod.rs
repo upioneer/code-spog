@@ -1,8 +1,12 @@
+pub mod arg_builder;
 pub mod cockpit;
 pub mod dir_picker;
+pub mod guide;
 pub mod modals;
 pub mod onboarding;
+pub mod workspace_modals;
 pub mod workspace_view;
+pub mod workspace_wizard;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
