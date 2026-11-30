@@ -6,14 +6,16 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitDirection {
+    #[default]
     Vertical,
     Horizontal,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum LayoutRecipe {
     #[default]
     Solo,
@@ -24,6 +26,14 @@ pub enum LayoutRecipe {
 impl LayoutRecipe {
     pub fn all() -> &'static [Self] {
         &[Self::Solo, Self::TwinAgents, Self::AgentPlusUtility]
+    }
+
+    pub fn to_index(self) -> usize {
+        match self {
+            Self::Solo => 0,
+            Self::TwinAgents => 1,
+            Self::AgentPlusUtility => 2,
+        }
     }
 
     pub fn label(&self) -> &'static str {

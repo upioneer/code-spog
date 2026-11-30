@@ -13,9 +13,11 @@ The Single Pane of Glass for CLI Coding Agents.
 
 Code SPOG (`code-spog` and `spog`) is a Windows first (ConPTY), cross platform native Rust terminal multiplexer built specifically for CLI agentic coding workflows. It eliminates multi terminal setup friction and reboot recovery pain while maintaining visual, theme, and lockfile synergy with `code-scaffold`.
 
-![Code SPOG Demo](project_details/changelog/v0.2.0/demo.gif)
+![Code SPOG Demo](project_details/changelog/v0.2.1/demo.gif)
 
-## Key Features (v0.2.0)
+## Key Features (v0.2.1)
+
+* **Per Project Launch Isolation & Five Tier Fallback**: Each project directory remembers its own split layout (`Solo`, `Twin Agents`, `Agent + Utility`), ratio, orientation, and per pane harness settings without carrying splits across unrelated folders, while unconfigured repos default to `Solo (100%)` using onboarding `default_harness`, programmatically detected most recently used CLI, or alphabetical installed fallback.
 
 * **Six Step Onboarding & Interactive Quick Guide (`[?]`)**: Guided first run wizard with CLI PATH setup (`[P]`), theme RGB gradient hero logo, parent folders, pinned paths, default harness selection, keymap and theme preview, and a trackable `[ ]` / `[x]` Quick Guide reference reopenable anytime from Cockpit or Settings.
 * **Launch Cockpit & Compartmentalized Split Inspector**: Fuzzy project discovery grouped by Pinned, capped Recent (`5` by default, configurable `0` to `20`), and full path Parent Folder sections, paired with bordered cards for Split Layout (`20/80` to `80/20` in `5` percent steps, Vertical or Horizontal via `[V]`), active pane click or `[Tab]` editing, `.skills/.lockfile.json` badges, and Next Steps guidance.
@@ -27,7 +29,7 @@ Code SPOG (`code-spog` and `spog`) is a Windows first (ConPTY), cross platform n
 * **In Place OTA Self Updater (`--update` / `[U]`) & Dual Binary Parity**: GitHub release checks (`--check`, `--dry-run`), interactive self update progress modal, and atomic sibling `code-spog` / `spog` synchronization.
 * **Smart Clipboard, Greenfield `Ctrl+N` & Cohesive Theme Engine**: PNG bitmap extraction with `paste_template` formatting and TTL cleanup, `code-scaffold` greenfield launch handoff, and all `27` built in RGB themes plus `code-scaffold` theme sync.
 
-![Code SPOG Onboarding](project_details/changelog/v0.2.0/demo_splash.png)
+![Code SPOG Onboarding](project_details/changelog/v0.2.1/demo_splash.png)
 
 ## Supported Release Targets (5 Target Matrix)
 
@@ -115,7 +117,7 @@ cargo test --all-features
 ## Roadmap & Changelog
 
 * See [roadmap.md](project_details/roadmap.md) for upcoming `v0.3.0` (`code-scaffold` two way handoffs and cross harness context priming) and `v0.4.0` / `v0.5.0` (Agent Chat Room, Agent Boss orchestrator, safety guardrails, and Telegram group bridge).
-* See [v0.2.0 Changelog](project_details/changelog/v0.2.0/readme.md) and [v0.1.0 Changelog](project_details/changelog/v0.1.0/readme.md) for versioned release notes and captures.
+* See [v0.2.1 Changelog](project_details/changelog/v0.2.1/readme.md), [v0.2.0 Changelog](project_details/changelog/v0.2.0/readme.md), and [v0.1.0 Changelog](project_details/changelog/v0.1.0/readme.md) for versioned release notes and captures.
 
 ## Installed Agent Skills
 

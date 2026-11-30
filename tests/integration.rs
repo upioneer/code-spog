@@ -1819,3 +1819,159 @@ fn integration_cockpit_tab_preserves_pane1_and_pane2_harnesses() {
     assert_eq!(app.cockpit.editing_pane, 0);
     assert_eq!(app.cockpit.selected_harness_idx, 1);
 }
+
+#[test]
+fn integration_per_project_cockpit_config_isolation_and_fallback_waterfall() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    paths.ensure_dirs().unwrap();
+    let parent = dir.path().join("workspace_root");
+    let proj_a = parent.join("alpha");
+    let proj_b = parent.join("beta");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+
+    let cfg = AppConfig {
+        onboarding_complete: true,
+        parent_folders: vec![parent],
+        default_harness: Some("agy".to_string()),
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::load_or_init(paths.clone(), tx).unwrap();
+    // Put opencode (0), claude (1), agy (2) in deliberately non-alphabetical order
+    let make = |id: &str| InstalledHarness {
+        def: app.registry.find(id).unwrap().clone(),
+        resolved: ResolvedCommand {
+            program: PathBuf::from(id),
+            prefix_args: vec![],
+            resolved_path: PathBuf::from(id),
+        },
+    };
+    app.installed_harnesses = vec![make("opencode"), make("claude"), make("agy")];
+
+    // Move to beta then back to alpha so initial Cockpit state uses the test harnesses cleanly
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Down,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.cockpit.selected_recipe(), LayoutRecipe::Solo);
+    assert_eq!(app.cockpit.selected_harness_idx, 2); // agy (onboarding default)
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Up,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.cockpit.selected_harness_idx, 2);
+
+    // 1. Configure alpha: TwinAgents (L), ratio 20/80 (- x 6), Horizontal (V), Pane 1 = opencode (H)
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Char('l'),
+        KeyModifiers::NONE,
+    )));
+    for _ in 0..6 {
+        app.handle_app_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('-'),
+            KeyModifiers::NONE,
+        )));
+    }
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Char('v'),
+        KeyModifiers::NONE,
+    )));
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Char('h'),
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.cockpit.selected_recipe(), LayoutRecipe::TwinAgents);
+    assert_eq!(app.cockpit.split_ratio, 20);
+    assert_eq!(app.cockpit.split_direction, SplitDirection::Horizontal);
+    assert_eq!(app.cockpit.selected_harness_idx, 0); // opencode
+
+    // Tab to Pane 2 on alpha, pick beta as 2nd WD (Down), pick claude (idx 1) via 'h' if needed, Tab back
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Tab,
+        KeyModifiers::NONE,
+    )));
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Down,
+        KeyModifiers::NONE,
+    )));
+    // Set Pane 2 harness explicitly to claude (idx 1)
+    while app.cockpit.pane2.harness_idx != Some(1) {
+        app.handle_app_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('h'),
+            KeyModifiers::NONE,
+        )));
+    }
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Tab,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.cockpit.selected_project_idx, 0); // back on alpha
+    assert_eq!(app.cockpit.selected_harness_idx, 0); // opencode
+
+    // 2. Scroll Down to unconfigured beta -> MUST NOT carry alpha's split; defaults to Solo + onboarding default (agy)
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Down,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.cockpit.selected_project_idx, 1);
+    assert_eq!(app.cockpit.selected_recipe(), LayoutRecipe::Solo);
+    assert_eq!(app.cockpit.split_ratio, 50);
+    assert_eq!(app.cockpit.split_direction, SplitDirection::Vertical);
+    assert!(app.cockpit.pane2.project_dir.is_none());
+    assert!(app.cockpit.pane2.harness_idx.is_none());
+    assert_eq!(app.cockpit.selected_harness_idx, 2); // agy
+
+    // 3. Scroll Up back to alpha -> MUST restore alpha's exact split configuration
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Up,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.cockpit.selected_project_idx, 0);
+    assert_eq!(app.cockpit.selected_recipe(), LayoutRecipe::TwinAgents);
+    assert_eq!(app.cockpit.split_ratio, 20);
+    assert_eq!(app.cockpit.split_direction, SplitDirection::Horizontal);
+    assert_eq!(app.cockpit.selected_harness_idx, 0); // opencode
+    assert_eq!(app.cockpit.pane2.project_dir, Some(proj_b.clone()));
+    assert_eq!(app.cockpit.pane2.harness_idx, Some(1)); // claude
+
+    // Verify full persistence in config.toml
+    let reloaded_cfg = AppConfig::load(&paths).unwrap();
+    let alpha_mem = reloaded_cfg.get_project_harness(&proj_a).unwrap();
+    assert_eq!(alpha_mem.harness_id, "opencode");
+    assert_eq!(alpha_mem.recipe, LayoutRecipe::TwinAgents);
+    assert_eq!(alpha_mem.split_ratio, Some(20));
+    assert_eq!(alpha_mem.split_direction, SplitDirection::Horizontal);
+    let p2_mem = alpha_mem.pane2.as_ref().unwrap();
+    assert_eq!(p2_mem.project_dir, Some(proj_b.clone()));
+    assert_eq!(p2_mem.harness_id.as_deref(), Some("claude"));
+    assert!(reloaded_cfg.get_project_harness(&proj_b).is_none());
+
+    // 4. Skipped-onboarding fallback on unconfigured beta:
+    // Clear onboarding default -> detected MRU wins over alphabetical
+    app.config.default_harness = None;
+    app.config.last_used_harness = None;
+    app.detected_mru_harness = Some("opencode".to_string());
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Down,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.cockpit.selected_recipe(), LayoutRecipe::Solo);
+    assert_eq!(app.cockpit.selected_harness_idx, 0); // opencode via MRU
+
+    // No MRU detected -> alphabetical over installed harnesses (Antigravity / agy < Claude Code < OpenCode)
+    app.detected_mru_harness = None;
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Up,
+        KeyModifiers::NONE,
+    )));
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Down,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.cockpit.selected_recipe(), LayoutRecipe::Solo);
+    assert_eq!(app.cockpit.selected_harness_idx, 2); // agy alphabetically first despite idx 2
+}

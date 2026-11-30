@@ -2,15 +2,16 @@ use crate::clipboard::{
     extract_clipboard_for_harness, run_clipboard_cleanup, CleanupTrigger, SmartPasteResult,
 };
 use crate::config::{
-    normalize_project_key, AppConfig, AppPaths, ClipboardStorageMode, KeymapPreset,
-    MAX_STORED_RECENTS,
+    normalize_project_key, AppConfig, AppPaths, ClipboardStorageMode, KeymapPreset, Pane2Memory,
+    ProjectHarnessMemory, MAX_STORED_RECENTS,
 };
 use crate::discovery::{
     discover_projects, filter_projects, missing_parent_folders, ProjectEntry, ProjectGroup,
 };
 use crate::harness::{
-    probe_installed_harnesses, resolve_default_harness_for_project, ArgumentPreset, FlagKind,
-    HarnessRegistry, InstalledHarness,
+    detect_most_recently_used_harness, first_alphabetical_installed_harness,
+    probe_installed_harnesses, resolve_default_harness_for_project_with_mru, ArgumentPreset,
+    FlagKind, HarnessRegistry, InstalledHarness,
 };
 use crate::keybind::{Action, KeyInputOutcome, KeybindEngine};
 use crate::path_env::{add_dir_to_user_path, detect_current_exe_path_status, unix_install_command};
@@ -73,6 +74,7 @@ pub struct App {
     pub config: AppConfig,
     pub registry: HarnessRegistry,
     pub installed_harnesses: Vec<InstalledHarness>,
+    pub detected_mru_harness: Option<String>,
     pub all_themes: Vec<Theme>,
     pub theme: ResolvedTheme,
     pub projects: Vec<ProjectEntry>,
@@ -99,6 +101,8 @@ impl App {
         let config = AppConfig::load(&paths)?;
         let registry = HarnessRegistry::load_or_create(&paths)?;
         let installed_harnesses = probe_installed_harnesses(&registry);
+        let detected_mru_harness =
+            detect_most_recently_used_harness(&installed_harnesses).map(|h| h.def.id.clone());
 
         let all_themes =
             ThemeEngine::all_themes(config.theme_sync_code_scaffold, &config.custom_themes, None);
@@ -132,11 +136,30 @@ impl App {
             has_last_session,
             ..Default::default()
         };
+        let default_onboarding_harness_idx = config
+            .default_harness
+            .as_deref()
+            .or(config.last_used_harness.as_deref())
+            .or(detected_mru_harness.as_deref())
+            .and_then(|id| {
+                installed_harnesses
+                    .iter()
+                    .position(|h| h.def.id.eq_ignore_ascii_case(id))
+            })
+            .or_else(|| {
+                first_alphabetical_installed_harness(&installed_harnesses).and_then(|best| {
+                    installed_harnesses
+                        .iter()
+                        .position(|h| h.def.id.eq_ignore_ascii_case(&best.def.id))
+                })
+            })
+            .unwrap_or(0);
         let onboarding = OnboardingState {
             theme_idx: all_themes
                 .iter()
                 .position(|t| t.name == theme.base.name)
                 .unwrap_or(1),
+            harness_idx: default_onboarding_harness_idx,
             path_status: detect_current_exe_path_status(),
             ..Default::default()
         };
@@ -154,6 +177,7 @@ impl App {
             config,
             registry,
             installed_harnesses,
+            detected_mru_harness,
             all_themes,
             theme,
             projects,
@@ -990,12 +1014,15 @@ impl App {
                         if let Some(p1) = self.cockpit.pane1_locked_dir.take() {
                             let _ = self.focus_project_by_path(&p1);
                         }
-                        self.cockpit.status_msg = None;
                     }
+                    self.cockpit.split_ratio = 50;
+                    self.cockpit.pane2 = Pane2Config::default();
+                    self.cockpit.status_msg = None;
                 } else {
                     self.cockpit.split_ratio = next_recipe.default_ratio();
                     self.cockpit.status_msg = None;
                 }
+                self.save_current_cockpit_project_config();
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 if self.cockpit.selected_recipe() == LayoutRecipe::Solo {
@@ -1005,6 +1032,7 @@ impl App {
                 } else {
                     self.cockpit.split_ratio = (self.cockpit.split_ratio + 5).min(80);
                     self.cockpit.status_msg = None;
+                    self.save_current_cockpit_project_config();
                 }
             }
             KeyCode::Char('-') | KeyCode::Char('_') => {
@@ -1015,6 +1043,7 @@ impl App {
                 } else {
                     self.cockpit.split_ratio = self.cockpit.split_ratio.saturating_sub(5).max(20);
                     self.cockpit.status_msg = None;
+                    self.save_current_cockpit_project_config();
                 }
             }
             KeyCode::Char('v') | KeyCode::Char('V') => {
@@ -1029,6 +1058,7 @@ impl App {
                         SplitDirection::Horizontal => SplitDirection::Vertical,
                     };
                     self.cockpit.status_msg = None;
+                    self.save_current_cockpit_project_config();
                 }
             }
             KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Right => {
@@ -1049,6 +1079,7 @@ impl App {
                         self.cockpit.selected_preset_idx = 0;
                         self.cockpit.custom_args = None;
                     }
+                    self.save_current_cockpit_project_config();
                 }
             }
             KeyCode::Left => {
@@ -1074,6 +1105,7 @@ impl App {
                         self.cockpit.selected_preset_idx = 0;
                         self.cockpit.custom_args = None;
                     }
+                    self.save_current_cockpit_project_config();
                 }
             }
             KeyCode::Char('p') | KeyCode::Char('P') => {
@@ -1089,6 +1121,7 @@ impl App {
                         self.cockpit.pane2.preset_idx = (self.cockpit.pane2.preset_idx + 1) % len;
                         self.cockpit.pane2.custom_args = None;
                     }
+                    self.save_current_cockpit_project_config();
                 } else if let Some(h) = self
                     .installed_harnesses
                     .get(self.cockpit.selected_harness_idx)
@@ -1096,12 +1129,14 @@ impl App {
                     let len = h.def.all_presets().len().max(1);
                     self.cockpit.selected_preset_idx = (self.cockpit.selected_preset_idx + 1) % len;
                     self.cockpit.custom_args = None;
+                    self.save_current_cockpit_project_config();
                 }
             }
             KeyCode::Char('x') | KeyCode::Char('X') => {
                 if self.cockpit.selected_recipe() != LayoutRecipe::Solo {
                     self.cockpit.pane2 = Pane2Config::default();
                     self.cockpit.status_msg = Some("Reset Pane 2 to recipe default.".to_string());
+                    self.save_current_cockpit_project_config();
                 }
             }
             KeyCode::Char('a') | KeyCode::Char('A') => {
@@ -2575,7 +2610,6 @@ impl App {
                         "Custom",
                         composed.clone(),
                     );
-                    let _ = self.config.save(&self.paths);
                     if builder.target_pane == 1 {
                         let h_idx = self
                             .cockpit
@@ -2587,6 +2621,7 @@ impl App {
                     } else {
                         self.cockpit.custom_args = Some(composed);
                     }
+                    self.save_current_cockpit_project_config();
                     self.cockpit.status_msg = Some(format!(
                         "Set project default for {}: {}",
                         proj.display(),
@@ -2922,6 +2957,7 @@ impl App {
                 self.cockpit.pane2.project_dir = Some(cleaned.clone());
                 self.sync_pane2_harness_for_path(&cleaned);
                 let _ = self.focus_project_by_path(&cleaned);
+                self.save_current_cockpit_project_config();
                 self.cockpit.status_msg = Some(format!("Pane 2 WD set to {}", cleaned.display()));
             }
             DirectoryPickerTarget::WorkspaceOpenFolder => {
@@ -3532,7 +3568,12 @@ impl App {
         };
 
         if let Some((installed_h, preset_name, extra_args)) =
-            resolve_default_harness_for_project(&proj.path, &self.config, &self.installed_harnesses)
+            resolve_default_harness_for_project_with_mru(
+                &proj.path,
+                &self.config,
+                &self.installed_harnesses,
+                self.detected_mru_harness.as_deref(),
+            )
         {
             if let Some(h_idx) = self
                 .installed_harnesses
@@ -3554,11 +3595,125 @@ impl App {
                 };
             }
         }
+
+        if let Some(mem) = self.config.get_project_harness(&proj.path).cloned() {
+            self.cockpit.selected_recipe_idx = mem.recipe.to_index();
+            self.cockpit.split_ratio = if mem.recipe == LayoutRecipe::Solo {
+                50
+            } else {
+                mem.split_ratio
+                    .unwrap_or_else(|| mem.recipe.default_ratio())
+                    .clamp(20, 80)
+            };
+            self.cockpit.split_direction = mem.split_direction;
+            if mem.recipe != LayoutRecipe::Solo {
+                if let Some(p2_mem) = mem.pane2 {
+                    let harness_idx = p2_mem.harness_id.as_deref().and_then(|id| {
+                        self.installed_harnesses
+                            .iter()
+                            .position(|h| h.def.id.eq_ignore_ascii_case(id))
+                    });
+                    let preset_idx = harness_idx
+                        .and_then(|idx| self.installed_harnesses.get(idx))
+                        .map(|h| {
+                            h.def
+                                .all_presets()
+                                .iter()
+                                .position(|p| p.name.eq_ignore_ascii_case(&p2_mem.preset_name))
+                                .unwrap_or(0)
+                        })
+                        .unwrap_or(0);
+                    self.cockpit.pane2 = Pane2Config {
+                        project_dir: p2_mem.project_dir,
+                        harness_idx,
+                        preset_idx,
+                        custom_args: if p2_mem.extra_args.is_empty() {
+                            None
+                        } else {
+                            Some(p2_mem.extra_args)
+                        },
+                    };
+                } else {
+                    self.cockpit.pane2 = Pane2Config::default();
+                }
+            } else {
+                self.cockpit.pane2 = Pane2Config::default();
+            }
+        } else {
+            self.cockpit.selected_recipe_idx = LayoutRecipe::Solo.to_index();
+            self.cockpit.split_ratio = 50;
+            self.cockpit.split_direction = SplitDirection::Vertical;
+            self.cockpit.pane2 = Pane2Config::default();
+        }
+    }
+
+    fn save_current_cockpit_project_config(&mut self) {
+        let p1_dir = if self.cockpit.editing_pane == 1 {
+            self.cockpit
+                .pane1_locked_dir
+                .clone()
+                .or_else(|| self.selected_cockpit_project_clone().map(|p| p.path))
+        } else {
+            self.selected_cockpit_project_clone().map(|p| p.path)
+        };
+        let Some(p1_dir) = p1_dir else {
+            return;
+        };
+
+        let (harness_id, preset_name, extra_args) = self.resolve_harness_command(
+            self.cockpit.selected_harness_idx,
+            self.cockpit.selected_preset_idx,
+            self.cockpit.custom_args.as_deref(),
+        );
+        let recipe = self.cockpit.selected_recipe();
+        let (split_ratio, pane2) = if recipe == LayoutRecipe::Solo {
+            (None, None)
+        } else {
+            let p2_mem = match self.cockpit.pane2.harness_idx {
+                Some(h2_idx) => {
+                    let (h2_id, p2_preset, p2_extra) = self.resolve_harness_command(
+                        h2_idx,
+                        self.cockpit.pane2.preset_idx,
+                        self.cockpit.pane2.custom_args.as_deref(),
+                    );
+                    Pane2Memory {
+                        project_dir: self.cockpit.pane2.project_dir.clone(),
+                        harness_id: Some(h2_id),
+                        preset_name: p2_preset,
+                        extra_args: p2_extra,
+                    }
+                }
+                None => Pane2Memory {
+                    project_dir: self.cockpit.pane2.project_dir.clone(),
+                    harness_id: None,
+                    preset_name: String::new(),
+                    extra_args: self.cockpit.pane2.custom_args.clone().unwrap_or_default(),
+                },
+            };
+            (Some(self.cockpit.split_ratio.clamp(20, 80)), Some(p2_mem))
+        };
+
+        let memory = ProjectHarnessMemory {
+            harness_id,
+            preset_name,
+            extra_args,
+            recipe,
+            split_ratio,
+            split_direction: self.cockpit.split_direction,
+            pane2,
+        };
+        self.config.remember_project_cockpit_config(&p1_dir, memory);
+        let _ = self.config.save(&self.paths);
     }
 
     fn sync_pane2_harness_for_path(&mut self, path: &std::path::Path) {
         if let Some((installed_h, preset_name, extra_args)) =
-            resolve_default_harness_for_project(path, &self.config, &self.installed_harnesses)
+            resolve_default_harness_for_project_with_mru(
+                path,
+                &self.config,
+                &self.installed_harnesses,
+                self.detected_mru_harness.as_deref(),
+            )
         {
             if let Some(h_idx) = self
                 .installed_harnesses
@@ -3588,6 +3743,7 @@ impl App {
         };
         self.cockpit.pane2.project_dir = Some(proj.path.clone());
         self.sync_pane2_harness_for_path(&proj.path);
+        self.save_current_cockpit_project_config();
     }
 
     fn resolve_harness_command(
@@ -3884,9 +4040,12 @@ impl App {
         let Some(proj) = self.projects.get(split.project_idx) else {
             return;
         };
-        if let Some((installed_h, preset_name, _)) =
-            resolve_default_harness_for_project(&proj.path, &self.config, &self.installed_harnesses)
-        {
+        if let Some((installed_h, preset_name, _)) = resolve_default_harness_for_project_with_mru(
+            &proj.path,
+            &self.config,
+            &self.installed_harnesses,
+            self.detected_mru_harness.as_deref(),
+        ) {
             if let Some(h_idx) = self
                 .installed_harnesses
                 .iter()
@@ -4142,7 +4301,12 @@ impl App {
             return;
         };
         let Some((installed_h, preset_name, extra_args)) =
-            resolve_default_harness_for_project(dir, &self.config, &self.installed_harnesses)
+            resolve_default_harness_for_project_with_mru(
+                dir,
+                &self.config,
+                &self.installed_harnesses,
+                self.detected_mru_harness.as_deref(),
+            )
         else {
             return;
         };
@@ -4493,21 +4657,21 @@ impl App {
     fn launch_selected_cockpit_project(&mut self) -> Result<()> {
         let (pane1, pane2_opt) = self.resolve_cockpit_launch_specs()?;
 
+        self.save_current_cockpit_project_config();
         self.config.record_recent_project(&pane1.project_dir);
-        self.config.remember_project_harness(
-            &pane1.project_dir,
-            &pane1.harness_id,
-            &pane1.preset_name,
-            pane1.extra_args.clone(),
-        );
+        self.config.last_used_harness = Some(pane1.harness_id.clone());
         if let Some((_, _, pane2)) = &pane2_opt {
             self.config.record_recent_project(&pane2.project_dir);
-            self.config.remember_project_harness(
-                &pane2.project_dir,
-                &pane2.harness_id,
-                &pane2.preset_name,
-                pane2.extra_args.clone(),
-            );
+            if !normalize_project_key(&pane1.project_dir)
+                .eq_ignore_ascii_case(&normalize_project_key(&pane2.project_dir))
+            {
+                self.config.remember_project_harness(
+                    &pane2.project_dir,
+                    &pane2.harness_id,
+                    &pane2.preset_name,
+                    pane2.extra_args.clone(),
+                );
+            }
         }
         let _ = self.config.save(&self.paths);
         self.projects = discover_projects(&self.config);
@@ -4589,12 +4753,14 @@ impl App {
         project_dir: PathBuf,
         use_scaffold: bool,
     ) -> Result<()> {
-        let target_harness_id = self
-            .config
-            .default_harness
-            .clone()
-            .or_else(|| self.installed_harnesses.first().map(|h| h.def.id.clone()))
-            .unwrap_or_else(|| "shell".to_string());
+        let target_harness_id = resolve_default_harness_for_project_with_mru(
+            &project_dir,
+            &self.config,
+            &self.installed_harnesses,
+            self.detected_mru_harness.as_deref(),
+        )
+        .map(|(h, _, _)| h.def.id.clone())
+        .unwrap_or_else(|| self.default_utility_harness_id());
 
         self.config.record_recent_project(&project_dir);
         let _ = self.config.save(&self.paths);
@@ -4716,6 +4882,7 @@ impl App {
         self.pool.kill_session(&old_id);
         self.config
             .remember_project_harness(&cwd, new_harness_id, "Default", vec![]);
+        self.config.last_used_harness = Some(new_harness_id.to_string());
         let _ = self.config.save(&self.paths);
         self.sync_pane_sizes();
         self.persist_last_session();
@@ -4862,8 +5029,12 @@ impl App {
         self.projects = discover_projects(&self.config);
 
         let (harness_id, preset_name, extra_args) = if let Some((h, preset, args)) =
-            resolve_default_harness_for_project(&cleaned, &self.config, &self.installed_harnesses)
-        {
+            resolve_default_harness_for_project_with_mru(
+                &cleaned,
+                &self.config,
+                &self.installed_harnesses,
+                self.detected_mru_harness.as_deref(),
+            ) {
             (h.def.id.clone(), preset, args)
         } else {
             (

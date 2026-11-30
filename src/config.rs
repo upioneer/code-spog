@@ -1,4 +1,5 @@
 use crate::theme::{CustomThemeDef, MuxTokenOverrides};
+use crate::workspace::{LayoutRecipe, SplitDirection};
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -127,10 +128,23 @@ pub struct ClipboardConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
+pub struct Pane2Memory {
+    pub project_dir: Option<PathBuf>,
+    pub harness_id: Option<String>,
+    pub preset_name: String,
+    pub extra_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
 pub struct ProjectHarnessMemory {
     pub harness_id: String,
     pub preset_name: String,
     pub extra_args: Vec<String>,
+    pub recipe: LayoutRecipe,
+    pub split_ratio: Option<u16>,
+    pub split_direction: SplitDirection,
+    pub pane2: Option<Pane2Memory>,
 }
 
 pub const DEFAULT_MAX_COCKPIT_RECENTS: usize = 5;
@@ -145,6 +159,7 @@ pub struct AppConfig {
     pub recent_projects: Vec<PathBuf>,
     pub max_cockpit_recents: usize,
     pub default_harness: Option<String>,
+    pub last_used_harness: Option<String>,
     pub keymap_preset: KeymapPreset,
     pub keybind_overrides: HashMap<String, String>,
     pub theme: Option<String>,
@@ -169,6 +184,7 @@ impl Default for AppConfig {
             recent_projects: Vec::new(),
             max_cockpit_recents: DEFAULT_MAX_COCKPIT_RECENTS,
             default_harness: None,
+            last_used_harness: None,
             keymap_preset: KeymapPreset::Prefix,
             keybind_overrides: HashMap::new(),
             theme: None,
@@ -314,14 +330,15 @@ impl AppConfig {
         extra_args: Vec<String>,
     ) {
         let key = normalize_project_key(dir);
-        self.project_memory.insert(
-            key,
-            ProjectHarnessMemory {
-                harness_id: harness_id.to_string(),
-                preset_name: preset_name.to_string(),
-                extra_args,
-            },
-        );
+        let entry = self.project_memory.entry(key).or_default();
+        entry.harness_id = harness_id.to_string();
+        entry.preset_name = preset_name.to_string();
+        entry.extra_args = extra_args;
+    }
+
+    pub fn remember_project_cockpit_config(&mut self, dir: &Path, memory: ProjectHarnessMemory) {
+        let key = normalize_project_key(dir);
+        self.project_memory.insert(key, memory);
     }
 
     pub fn get_project_harness(&self, dir: &Path) -> Option<&ProjectHarnessMemory> {

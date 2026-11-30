@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArgumentPreset {
@@ -693,15 +694,181 @@ pub fn probe_installed_harnesses(registry: &HarnessRegistry) -> Vec<InstalledHar
     installed
 }
 
-/// Four-tier harness resolution waterfall:
+fn latest_path_mtime(path: &Path) -> Option<SystemTime> {
+    let meta = fs::metadata(path).ok()?;
+    let mut best = meta.modified().ok();
+    if meta.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.take(64).flatten() {
+                if let Ok(em) = entry.metadata() {
+                    if let Ok(t) = em.modified() {
+                        best = Some(match best {
+                            Some(cur) if cur >= t => cur,
+                            _ => t,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn harness_mru_candidates(
+    id: &str,
+    home_dir: Option<&Path>,
+    appdata_dir: Option<&Path>,
+    local_appdata_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    match id.to_ascii_lowercase().as_str() {
+        "agy" => {
+            if let Some(h) = home_dir {
+                paths.push(h.join(".gemini").join("antigravity-cli"));
+                paths.push(h.join(".gemini").join("antigravity-cli").join("brain"));
+                paths.push(h.join(".gemini").join("antigravity"));
+            }
+        }
+        "claude" => {
+            if let Some(h) = home_dir {
+                paths.push(h.join(".claude").join("history.jsonl"));
+                paths.push(h.join(".claude").join("projects"));
+                paths.push(h.join(".claude.json"));
+            }
+        }
+        "codex" => {
+            if let Some(h) = home_dir {
+                paths.push(h.join(".codex").join("history.jsonl"));
+                paths.push(h.join(".codex").join("sessions"));
+                paths.push(h.join(".codex").join("config.toml"));
+            }
+        }
+        "gemini" => {
+            if let Some(h) = home_dir {
+                paths.push(h.join(".gemini").join("tmp"));
+                paths.push(h.join(".gemini").join("settings.json"));
+            }
+        }
+        "opencode" => {
+            if let Some(h) = home_dir {
+                paths.push(h.join(".local").join("share").join("opencode"));
+                paths.push(h.join(".config").join("opencode"));
+            }
+            if let Some(a) = appdata_dir {
+                paths.push(a.join("opencode"));
+            }
+            if let Some(la) = local_appdata_dir {
+                paths.push(la.join("opencode"));
+            }
+        }
+        "muse" => {
+            if let Some(h) = home_dir {
+                paths.push(h.join(".muse"));
+                paths.push(h.join(".config").join("muse"));
+            }
+            if let Some(a) = appdata_dir {
+                paths.push(a.join("muse"));
+            }
+            if let Some(la) = local_appdata_dir {
+                paths.push(la.join("muse"));
+            }
+        }
+        _ => {}
+    }
+    paths
+}
+
+/// Programmatically detects the most recently used installed non-shell harness
+/// from read-only metadata timestamps in known CLI state directories.
+pub fn detect_most_recently_used_harness_in<'a>(
+    installed: &'a [InstalledHarness],
+    home_dir: Option<&Path>,
+    appdata_dir: Option<&Path>,
+    local_appdata_dir: Option<&Path>,
+) -> Option<&'a InstalledHarness> {
+    let mut best: Option<(SystemTime, (String, String), &'a InstalledHarness)> = None;
+    for h in installed.iter().filter(|item| !item.def.is_shell) {
+        let mut newest_for_harness: Option<SystemTime> = None;
+        for candidate in harness_mru_candidates(&h.def.id, home_dir, appdata_dir, local_appdata_dir)
+        {
+            if let Some(t) = latest_path_mtime(&candidate) {
+                newest_for_harness = Some(match newest_for_harness {
+                    Some(cur) if cur >= t => cur,
+                    _ => t,
+                });
+            }
+        }
+        if let Some(t) = newest_for_harness {
+            let sort_key = (
+                h.def.display_name.to_ascii_lowercase(),
+                h.def.id.to_ascii_lowercase(),
+            );
+            let replace = match &best {
+                None => true,
+                Some((best_t, best_key, _)) => {
+                    t > *best_t || (t == *best_t && sort_key < *best_key)
+                }
+            };
+            if replace {
+                best = Some((t, sort_key, h));
+            }
+        }
+    }
+    best.map(|(_, _, h)| h)
+}
+
+/// Detects the most recently used installed non-shell harness on the current host.
+pub fn detect_most_recently_used_harness(
+    installed: &[InstalledHarness],
+) -> Option<&InstalledHarness> {
+    let home = directories::UserDirs::new()
+        .map(|u| u.home_dir().to_path_buf())
+        .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
+        .or_else(|| env::var_os("HOME").map(PathBuf::from));
+    let appdata = env::var_os("APPDATA").map(PathBuf::from);
+    let local_appdata = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    detect_most_recently_used_harness_in(
+        installed,
+        home.as_deref(),
+        appdata.as_deref(),
+        local_appdata.as_deref(),
+    )
+}
+
+/// Returns the alphabetically first installed harness, preferring non-shell coding harnesses.
+pub fn first_alphabetical_installed_harness(
+    installed: &[InstalledHarness],
+) -> Option<&InstalledHarness> {
+    installed
+        .iter()
+        .filter(|h| !h.def.is_shell)
+        .min_by_key(|h| {
+            (
+                h.def.display_name.to_ascii_lowercase(),
+                h.def.id.to_ascii_lowercase(),
+            )
+        })
+        .or_else(|| {
+            installed.iter().min_by_key(|h| {
+                (
+                    h.def.display_name.to_ascii_lowercase(),
+                    h.def.id.to_ascii_lowercase(),
+                )
+            })
+        })
+}
+
+/// Five-tier harness resolution waterfall:
 /// 1. Installed binary gate (input `installed` slice)
 /// 2. Per-project memory in `config`
-/// 3. Global default harness in `config`
-/// 4. First available installed non-shell harness (or any installed shell)
-pub fn resolve_default_harness_for_project<'a>(
+/// 3. Onboarding / global default harness in `config`
+/// 4. Programmatically detected MRU (`config.last_used_harness`, then `detected_mru`)
+/// 5. Alphabetical fallback across installed non-shell harnesses (then shells)
+pub fn resolve_default_harness_for_project_with_mru<'a>(
     project_dir: &Path,
     config: &AppConfig,
     installed: &'a [InstalledHarness],
+    detected_mru: Option<&str>,
 ) -> Option<(&'a InstalledHarness, String, Vec<String>)> {
     if installed.is_empty() {
         return None;
@@ -709,20 +876,22 @@ pub fn resolve_default_harness_for_project<'a>(
 
     // Tier 2: Per-project memory (must still pass Tier 1 installed gate).
     if let Some(mem) = config.get_project_harness(project_dir) {
-        if let Some(h) = installed
-            .iter()
-            .find(|item| item.def.id.eq_ignore_ascii_case(&mem.harness_id))
-        {
-            let preset = if mem.preset_name.is_empty() {
-                "Default".to_string()
-            } else {
-                mem.preset_name.clone()
-            };
-            return Some((h, preset, mem.extra_args.clone()));
+        if !mem.harness_id.is_empty() {
+            if let Some(h) = installed
+                .iter()
+                .find(|item| item.def.id.eq_ignore_ascii_case(&mem.harness_id))
+            {
+                let preset = if mem.preset_name.is_empty() {
+                    "Default".to_string()
+                } else {
+                    mem.preset_name.clone()
+                };
+                return Some((h, preset, mem.extra_args.clone()));
+            }
         }
     }
 
-    // Tier 3: Global default harness.
+    // Tier 3: Onboarding / global default harness.
     if let Some(default_id) = &config.default_harness {
         if let Some(h) = installed
             .iter()
@@ -732,12 +901,32 @@ pub fn resolve_default_harness_for_project<'a>(
         }
     }
 
-    // Tier 4: Prefer first installed coding harness over fallback raw shells.
-    let chosen = installed
-        .iter()
-        .find(|h| !h.def.is_shell)
-        .unwrap_or(&installed[0]);
-    Some((chosen, "Default".to_string(), Vec::new()))
+    // Tier 4: Programmatically detected MRU (`last_used_harness`, then `detected_mru`).
+    for candidate in config
+        .last_used_harness
+        .as_deref()
+        .into_iter()
+        .chain(detected_mru)
+    {
+        if let Some(h) = installed
+            .iter()
+            .find(|item| item.def.id.eq_ignore_ascii_case(candidate))
+        {
+            return Some((h, "Default".to_string(), Vec::new()));
+        }
+    }
+
+    // Tier 5: Alphabetical fallback across installed non-shell harnesses (or shells).
+    first_alphabetical_installed_harness(installed).map(|h| (h, "Default".to_string(), Vec::new()))
+}
+
+/// Deterministic wrapper delegating to `resolve_default_harness_for_project_with_mru` with no MRU hint.
+pub fn resolve_default_harness_for_project<'a>(
+    project_dir: &Path,
+    config: &AppConfig,
+    installed: &'a [InstalledHarness],
+) -> Option<(&'a InstalledHarness, String, Vec<String>)> {
+    resolve_default_harness_for_project_with_mru(project_dir, config, installed, None)
 }
 
 pub fn format_paste_path(harness: Option<&HarnessDef>, path: &Path) -> String {
@@ -883,5 +1072,92 @@ mod tests {
         reg.find_mut("agy").unwrap().display_name = "My AGY".to_string();
         reg.merge_curated_schemas();
         assert_eq!(reg.find("agy").unwrap().display_name, "My AGY");
+    }
+
+    #[test]
+    fn test_mru_detection_and_alphabetical_fallback() {
+        let registry = HarnessRegistry::default();
+        // Order intentionally puts opencode before agy and pwsh first to test sorting vs insertion order
+        let make = |id: &str| InstalledHarness {
+            def: registry.find(id).unwrap().clone(),
+            resolved: ResolvedCommand {
+                program: PathBuf::from(id),
+                prefix_args: vec![],
+                resolved_path: PathBuf::from(id),
+            },
+        };
+        let installed = vec![make("pwsh"), make("opencode"), make("agy"), make("claude")];
+        let proj = Path::new("C:/dev/Projects/unconfigured");
+
+        // Onboarding default wins over MRU when set
+        let cfg_with_default = AppConfig {
+            default_harness: Some("claude".to_string()),
+            last_used_harness: Some("opencode".to_string()),
+            ..Default::default()
+        };
+        let (h_def, _, _) = resolve_default_harness_for_project_with_mru(
+            proj,
+            &cfg_with_default,
+            &installed,
+            Some("agy"),
+        )
+        .unwrap();
+        assert_eq!(h_def.def.id, "claude");
+
+        // Programmatic MRU detection picks newest metadata timestamp across installed non-shells
+        let root = tempdir().unwrap();
+        let home = root.path();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(home.join(".claude").join("history.jsonl"), b"old").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::create_dir_all(home.join(".local").join("share").join("opencode")).unwrap();
+        fs::write(
+            home.join(".local")
+                .join("share")
+                .join("opencode")
+                .join("db"),
+            b"newer",
+        )
+        .unwrap();
+        let mru = detect_most_recently_used_harness_in(&installed, Some(home), None, None).unwrap();
+        assert_eq!(mru.def.id, "opencode");
+
+        // Skipped onboarding uses config.last_used_harness when set
+        let cfg_last_used = AppConfig {
+            last_used_harness: Some("agy".to_string()),
+            ..Default::default()
+        };
+        let (h_last, _, _) = resolve_default_harness_for_project_with_mru(
+            proj,
+            &cfg_last_used,
+            &installed,
+            Some("opencode"),
+        )
+        .unwrap();
+        assert_eq!(h_last.def.id, "agy");
+
+        // Skipped onboarding with no last_used uses detected MRU
+        let cfg_none = AppConfig::default();
+        let (h_mru, _, _) = resolve_default_harness_for_project_with_mru(
+            proj,
+            &cfg_none,
+            &installed,
+            Some("opencode"),
+        )
+        .unwrap();
+        assert_eq!(h_mru.def.id, "opencode");
+
+        // Neither onboarding default nor MRU -> alphabetical over installed non-shells (Antigravity < Claude Code < OpenCode)
+        let (h_alpha, _, _) =
+            resolve_default_harness_for_project_with_mru(proj, &cfg_none, &installed, None)
+                .unwrap();
+        assert_eq!(h_alpha.def.id, "agy");
+
+        // Shells-only fallback sorts alphabetically (bash < cmd < pwsh)
+        let shells_only = vec![make("pwsh"), make("cmd"), make("bash")];
+        let (h_shell, _, _) =
+            resolve_default_harness_for_project_with_mru(proj, &cfg_none, &shells_only, None)
+                .unwrap();
+        assert_eq!(h_shell.def.id, "bash");
     }
 }

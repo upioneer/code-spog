@@ -77,7 +77,7 @@ Screenshot demo_main.png
 # Launch workspace with 70/30 split panes and default-open Unified Sidebar
 Enter
 Sleep 2500ms
-Type `echo "Code SPOG v0.2.0 Ready"`
+Type `echo "Code SPOG v0.2.1 Ready"`
 Enter
 Sleep 1500ms
 Screenshot demo_final.png
