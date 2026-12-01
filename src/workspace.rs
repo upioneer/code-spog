@@ -309,6 +309,12 @@ pub struct WorkspaceManager {
 }
 
 impl WorkspaceManager {
+    pub fn is_active_workspace_name(&self, name: &str) -> bool {
+        self.active_workspace_name
+            .as_deref()
+            .is_some_and(|active| active.eq_ignore_ascii_case(name))
+    }
+
     pub fn allocate_tab_id(&mut self) -> String {
         let id = format!("tab-{}", self.next_tab_seq + 1);
         self.next_tab_seq += 1;

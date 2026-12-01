@@ -10,6 +10,7 @@ pub enum ProjectGroup {
     Pinned,
     Recent,
     ParentFolder(PathBuf),
+    CurrentDir,
 }
 
 impl ProjectGroup {
@@ -18,6 +19,7 @@ impl ProjectGroup {
             Self::Pinned => "PINNED".to_string(),
             Self::Recent => "RECENT".to_string(),
             Self::ParentFolder(path) => path.to_string_lossy().replace("\\\\?\\", ""),
+            Self::CurrentDir => "CURRENT FOLDER (click [Folders] to add project roots)".to_string(),
         }
     }
 
@@ -28,6 +30,7 @@ impl ProjectGroup {
             Self::ParentFolder(path) => {
                 format!("FOLDER: {}", path.to_string_lossy().replace("\\\\?\\", ""))
             }
+            Self::CurrentDir => "CURRENT FOLDER".to_string(),
         }
     }
 }
@@ -195,7 +198,70 @@ pub fn discover_projects(config: &AppConfig) -> Vec<ProjectEntry> {
         }
     }
 
+    if out.is_empty()
+        && config.parent_folders.is_empty()
+        && config.pinned_paths.is_empty()
+        && config.recent_projects.is_empty()
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            if cwd.is_dir() {
+                let clean = PathBuf::from(cwd.to_string_lossy().replace("\\\\?\\", ""));
+                out.push(build_entry(&clean, ProjectGroup::CurrentDir));
+            }
+        }
+    }
+
     out
+}
+
+/// Suggests up to 8 existing common project root folders for fast Setup onboarding.
+pub fn suggest_common_project_folders_in(
+    home_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if cfg!(windows) {
+        candidates.push(PathBuf::from(r"C:\dev\Projects"));
+        candidates.push(PathBuf::from(r"C:\dev"));
+    }
+    if let Some(h) = home_dir {
+        for rel in ["Projects", "projects", "code", "dev", "repos", "workspace"] {
+            candidates.push(h.join(rel));
+        }
+    }
+    if let Some(c) = cwd {
+        if c.join(".git").exists() {
+            if let Some(parent) = c.parent() {
+                candidates.push(parent.to_path_buf());
+            }
+        }
+        candidates.push(c.to_path_buf());
+    }
+
+    let mut seen = HashSet::new();
+    let mut existing = Vec::new();
+    for path in candidates {
+        if path.is_dir() {
+            let clean = PathBuf::from(path.to_string_lossy().replace("\\\\?\\", ""));
+            let key = normalize_project_key(&clean).to_ascii_lowercase();
+            if seen.insert(key) {
+                existing.push(clean);
+                if existing.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+    existing
+}
+
+pub fn suggest_common_project_folders() -> Vec<PathBuf> {
+    let home = directories::UserDirs::new()
+        .map(|u| u.home_dir().to_path_buf())
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let cwd = std::env::current_dir().ok();
+    suggest_common_project_folders_in(home.as_deref(), cwd.as_deref())
 }
 
 /// Returns any configured `parent_folders` that no longer exist on disk.
@@ -293,6 +359,7 @@ fn filter_group_rank(group: &ProjectGroup) -> u8 {
         ProjectGroup::ParentFolder(_) => 0,
         ProjectGroup::Pinned => 1,
         ProjectGroup::Recent => 2,
+        ProjectGroup::CurrentDir => 3,
     }
 }
 
@@ -523,5 +590,25 @@ mod tests {
                 .count(),
             8
         );
+    }
+
+    #[test]
+    fn test_zero_config_cwd_fallback_and_folder_suggestions() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let projects_root = home.join("Projects");
+        let repo = projects_root.join("my-repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(home.join("code")).unwrap();
+
+        let suggested = suggest_common_project_folders_in(Some(&home), Some(&repo));
+        assert!(suggested.iter().any(|p| p == &projects_root));
+        assert!(suggested.iter().any(|p| p == &home.join("code")));
+        assert!(suggested.iter().any(|p| p == &repo));
+
+        let empty_cfg = AppConfig::default();
+        let entries = discover_projects(&empty_cfg);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].group, ProjectGroup::CurrentDir);
     }
 }

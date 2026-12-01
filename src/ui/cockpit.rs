@@ -3,7 +3,7 @@ use crate::discovery::{ProjectEntry, ProjectGroup};
 use crate::harness::InstalledHarness;
 use crate::theme::ResolvedTheme;
 use crate::workspace::{LayoutRecipe, SplitDirection};
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Wrap};
@@ -34,7 +34,24 @@ pub struct CockpitState {
     pub pane2: Pane2Config,
     pub pane1_card_rect: Option<Rect>,
     pub pane2_card_rect: Option<Rect>,
+    pub setup_nav_rect: Option<Rect>,
+    pub workspace_nav_rect: Option<Rect>,
+    pub resume_btn_rect: Option<Rect>,
+    pub new_project_btn_rect: Option<Rect>,
+    pub folders_btn_rect: Option<Rect>,
+    pub workspaces_btn_rect: Option<Rect>,
+    pub settings_btn_rect: Option<Rect>,
+    pub guide_btn_rect: Option<Rect>,
+    pub quit_btn_rect: Option<Rect>,
+    pub update_btn_rect: Option<Rect>,
+    pub search_box_rect: Option<Rect>,
+    pub project_row_rects: Vec<(usize, Rect)>,
+    pub launch_btn_rect: Option<Rect>,
+    pub toggle_split_btn_rect: Option<Rect>,
+    pub new_ws_btn_rect: Option<Rect>,
     pub has_last_session: bool,
+    pub live_session_count: usize,
+    pub has_parent_folders: bool,
     pub total_recents: usize,
     pub update_available: Option<String>,
     pub status_msg: Option<String>,
@@ -57,7 +74,24 @@ impl Default for CockpitState {
             pane2: Pane2Config::default(),
             pane1_card_rect: None,
             pane2_card_rect: None,
+            setup_nav_rect: None,
+            workspace_nav_rect: None,
+            resume_btn_rect: None,
+            new_project_btn_rect: None,
+            folders_btn_rect: None,
+            workspaces_btn_rect: None,
+            settings_btn_rect: None,
+            guide_btn_rect: None,
+            quit_btn_rect: None,
+            update_btn_rect: None,
+            search_box_rect: None,
+            project_row_rects: Vec::new(),
+            launch_btn_rect: None,
+            toggle_split_btn_rect: None,
+            new_ws_btn_rect: None,
             has_last_session: false,
+            live_session_count: 0,
+            has_parent_folders: false,
             total_recents: 0,
             update_available: None,
             status_msg: None,
@@ -70,6 +104,41 @@ impl CockpitState {
         let recipes = LayoutRecipe::all();
         recipes[self.selected_recipe_idx % recipes.len()]
     }
+
+    fn clear_hit_rects(&mut self) {
+        self.pane1_card_rect = None;
+        self.pane2_card_rect = None;
+        self.setup_nav_rect = None;
+        self.workspace_nav_rect = None;
+        self.resume_btn_rect = None;
+        self.new_project_btn_rect = None;
+        self.folders_btn_rect = None;
+        self.workspaces_btn_rect = None;
+        self.settings_btn_rect = None;
+        self.guide_btn_rect = None;
+        self.quit_btn_rect = None;
+        self.update_btn_rect = None;
+        self.search_box_rect = None;
+        self.project_row_rects.clear();
+        self.launch_btn_rect = None;
+        self.toggle_split_btn_rect = None;
+        self.new_ws_btn_rect = None;
+    }
+}
+
+/// Push a clickable text segment onto `spans` and record its exact 1-row `Rect`.
+fn push_btn_span<'a>(
+    spans: &mut Vec<Span<'a>>,
+    cursor_x: &mut u16,
+    y: u16,
+    label: &'a str,
+    style: Style,
+) -> Rect {
+    let w = label.chars().count() as u16;
+    let rect = Rect::new(*cursor_x, y, w, 1);
+    *cursor_x = cursor_x.saturating_add(w);
+    spans.push(Span::styled(label, style));
+    rect
 }
 
 pub fn render_cockpit(
@@ -81,111 +150,259 @@ pub fn render_cockpit(
     installed: &[InstalledHarness],
     theme: &ResolvedTheme,
 ) {
-    state.pane1_card_rect = None;
-    state.pane2_card_rect = None;
+    state.clear_hit_rects();
     frame.render_widget(
         Block::default().style(Style::default().bg(theme.base.bg).fg(theme.base.text)),
         area,
     );
 
-    let banner_height = if state.update_available.is_some() {
-        5
-    } else {
-        4
-    };
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(banner_height),
+            Constraint::Length(4),
             Constraint::Min(10),
             Constraint::Length(1),
         ])
         .split(area);
 
-    // Top Banner: Resume Last Session + Quick Actions + Missing Parent Warning
+    // Top Banner: Brand + 3-Stage Breadcrumb + Clickable Action Bar
+    let banner_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.mux.pane_border_active));
+    let banner_inner = banner_block.inner(root[0]);
+    frame.render_widget(banner_block, root[0]);
+
     let version = option_env!("GIT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
-    let resume_hint = if state.has_last_session {
-        "[R] Resume"
+    let mut row1_spans = Vec::new();
+    let mut x1 = banner_inner.x;
+    let y1 = banner_inner.y;
+
+    let brand = format!(" CODE SPOG v{} ", version);
+    x1 = x1.saturating_add(brand.chars().count() as u16);
+    row1_spans.push(Span::styled(
+        brand,
+        Style::default()
+            .bg(theme.base.primary)
+            .fg(theme.base.bg)
+            .add_modifier(Modifier::BOLD),
+    ));
+    let spacer = "  ";
+    x1 = x1.saturating_add(spacer.len() as u16);
+    row1_spans.push(Span::raw(spacer));
+
+    let setup_rect = push_btn_span(
+        &mut row1_spans,
+        &mut x1,
+        y1,
+        " 1. Setup ",
+        Style::default().fg(theme.base.secondary),
+    );
+    state.setup_nav_rect = Some(setup_rect);
+    x1 = x1.saturating_add(3);
+    row1_spans.push(Span::styled(
+        " > ",
+        Style::default().fg(theme.base.secondary),
+    ));
+
+    let stage2_lbl = " [2. Launcher] ";
+    x1 = x1.saturating_add(stage2_lbl.len() as u16);
+    row1_spans.push(Span::styled(
+        stage2_lbl,
+        Style::default()
+            .bg(theme.base.primary)
+            .fg(theme.base.bg)
+            .add_modifier(Modifier::BOLD),
+    ));
+    x1 = x1.saturating_add(3);
+    row1_spans.push(Span::styled(
+        " > ",
+        Style::default().fg(theme.base.secondary),
+    ));
+
+    let ws_lbl = if state.live_session_count > 0 {
+        format!(" 3. Workspace ({} live) ", state.live_session_count)
     } else {
-        "[No Previous Session]"
+        " 3. Workspace ".to_string()
     };
-    let mut row1_spans = vec![
-        Span::styled(
-            format!(" CODE SPOG v{} ", version),
+    let ws_style = if state.live_session_count > 0 {
+        Style::default()
+            .fg(theme.mux.status_running)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.base.secondary)
+    };
+    let ws_w = ws_lbl.chars().count() as u16;
+    state.workspace_nav_rect = Some(Rect::new(x1, y1, ws_w, 1));
+    x1 = x1.saturating_add(ws_w);
+    row1_spans.push(Span::styled(ws_lbl, ws_style));
+
+    if let Some(ver) = &state.update_available {
+        let sep = " | ";
+        x1 = x1.saturating_add(sep.len() as u16);
+        row1_spans.push(Span::styled(sep, Style::default().fg(theme.base.secondary)));
+        let upd_lbl = format!(" [Update v{} (U)] ", ver);
+        let upd_w = upd_lbl.chars().count() as u16;
+        state.update_btn_rect = Some(Rect::new(x1, y1, upd_w, 1));
+        x1 = x1.saturating_add(upd_w);
+        row1_spans.push(Span::styled(
+            upd_lbl,
             Style::default()
-                .bg(theme.base.primary)
+                .bg(theme.mux.status_running)
                 .fg(theme.base.bg)
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  Single Pane of Glass for CLI Coding Agents  |  Theme: "),
-        Span::styled(
-            &theme.base.name,
-            Style::default()
-                .fg(theme.base.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
-    if !missing_parents.is_empty() {
+        ));
+    } else {
+        let theme_info = format!("  |  Theme: {}", theme.base.name);
+        x1 = x1.saturating_add(theme_info.chars().count() as u16);
         row1_spans.push(Span::styled(
-            format!(
-                "  |  [!] {} parent folder(s) missing (press F)",
-                missing_parents.len()
-            ),
+            theme_info,
+            Style::default().fg(theme.base.secondary),
+        ));
+    }
+    if !missing_parents.is_empty() {
+        let warn = format!("  |  [!] {} missing", missing_parents.len());
+        row1_spans.push(Span::styled(
+            warn,
             Style::default()
                 .fg(theme.mux.status_waiting)
                 .add_modifier(Modifier::BOLD),
         ));
     }
+    let _ = x1;
 
-    let mut top_lines = vec![
-        Line::from(row1_spans),
-        Line::from(vec![
-            Span::styled(
-                format!(" {} ", resume_hint),
-                Style::default()
-                    .fg(if state.has_last_session {
-                        theme.mux.status_running
-                    } else {
-                        theme.base.secondary
-                    })
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" | [Ctrl+N] New Project | "),
-            Span::styled(
-                "[F] Manage Working Dirs",
-                Style::default()
-                    .fg(theme.base.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" | [W] Workspaces | [O] Settings | [?] Guide | [Q] Quit"),
-        ]),
-    ];
-    if let Some(ver) = &state.update_available {
-        top_lines.push(Line::from(Span::styled(
-            format!(" [Update Available: v{} - Press U] ", ver),
-            Style::default()
-                .fg(theme.mux.status_running)
-                .add_modifier(Modifier::BOLD),
-        )));
-    }
-    let banner = Paragraph::new(top_lines).alignment(Alignment::Left).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.mux.pane_border_active)),
+    // Row 2: Clickable Launcher Toolbar
+    let mut row2_spans = Vec::new();
+    let mut x2 = banner_inner.x;
+    let y2 = banner_inner.y.saturating_add(1);
+
+    let resume_lbl = if state.has_last_session {
+        " [Resume (R)] "
+    } else {
+        " [No Last Session] "
+    };
+    let resume_style = if state.has_last_session {
+        Style::default()
+            .fg(theme.mux.status_running)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.base.secondary)
+    };
+    state.resume_btn_rect = Some(push_btn_span(
+        &mut row2_spans,
+        &mut x2,
+        y2,
+        resume_lbl,
+        resume_style,
+    ));
+
+    let pipe = "|";
+    x2 = x2.saturating_add(1);
+    row2_spans.push(Span::styled(
+        pipe,
+        Style::default().fg(theme.base.secondary),
+    ));
+    state.new_project_btn_rect = Some(push_btn_span(
+        &mut row2_spans,
+        &mut x2,
+        y2,
+        " [+ New Project] ",
+        Style::default().fg(theme.base.text),
+    ));
+
+    x2 = x2.saturating_add(1);
+    row2_spans.push(Span::styled(
+        pipe,
+        Style::default().fg(theme.base.secondary),
+    ));
+    let folders_style = if !state.has_parent_folders || !missing_parents.is_empty() {
+        Style::default()
+            .fg(theme.base.primary)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(theme.base.accent)
+            .add_modifier(Modifier::BOLD)
+    };
+    state.folders_btn_rect = Some(push_btn_span(
+        &mut row2_spans,
+        &mut x2,
+        y2,
+        " [Folders (F)] ",
+        folders_style,
+    ));
+
+    x2 = x2.saturating_add(1);
+    row2_spans.push(Span::styled(
+        pipe,
+        Style::default().fg(theme.base.secondary),
+    ));
+    state.workspaces_btn_rect = Some(push_btn_span(
+        &mut row2_spans,
+        &mut x2,
+        y2,
+        " [Workspaces (W)] ",
+        Style::default().fg(theme.base.text),
+    ));
+
+    x2 = x2.saturating_add(1);
+    row2_spans.push(Span::styled(
+        pipe,
+        Style::default().fg(theme.base.secondary),
+    ));
+    state.settings_btn_rect = Some(push_btn_span(
+        &mut row2_spans,
+        &mut x2,
+        y2,
+        " [Settings (O)] ",
+        Style::default().fg(theme.base.text),
+    ));
+
+    x2 = x2.saturating_add(1);
+    row2_spans.push(Span::styled(
+        pipe,
+        Style::default().fg(theme.base.secondary),
+    ));
+    state.guide_btn_rect = Some(push_btn_span(
+        &mut row2_spans,
+        &mut x2,
+        y2,
+        " [? Guide] ",
+        Style::default().fg(theme.base.accent),
+    ));
+
+    x2 = x2.saturating_add(1);
+    row2_spans.push(Span::styled(
+        pipe,
+        Style::default().fg(theme.base.secondary),
+    ));
+    state.quit_btn_rect = Some(push_btn_span(
+        &mut row2_spans,
+        &mut x2,
+        y2,
+        " [Quit (Q)] ",
+        Style::default().fg(theme.base.secondary),
+    ));
+
+    frame.render_widget(
+        Paragraph::new(vec![Line::from(row1_spans), Line::from(row2_spans)]),
+        banner_inner,
     );
-    frame.render_widget(banner, root[0]);
 
-    // Split Body: Left Fuzzy Picker (52%) | Right Inspector (48%)
+    // Split Body: Column X (Projects 52%) | Column Y (Configure & Launch 48%)
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
         .split(root[1]);
 
-    // Left Column: Search + Project List
+    // Column X: Search + Project List + Local Keybind Bar
     let left_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
         .split(cols[0]);
 
     let search_border = if state.search_active {
@@ -193,9 +410,10 @@ pub fn render_cockpit(
     } else {
         theme.mux.pane_border_inactive
     };
+    state.search_box_rect = Some(left_chunks[0]);
     let search_box = Paragraph::new(state.search_query.as_str()).block(
         Block::default()
-            .title(" Fuzzy Search (/ to filter, Esc to clear) ")
+            .title(" Fuzzy Search (/ or click to filter, Esc to clear) ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(search_border)),
     );
@@ -216,9 +434,11 @@ pub fn render_cockpit(
         .count();
     let search_empty = state.search_query.trim().is_empty();
     let mut selected_visual_row: Option<usize> = None;
+    let mut item_to_proj_idx: Vec<Option<usize>> = Vec::new();
     let items: Vec<ListItem<'_>> = if filtered_projects.is_empty() {
+        item_to_proj_idx.push(None);
         vec![ListItem::new(
-            "No projects found. Press [F] to add Working Dirs or [Ctrl+N] to create a project.",
+            "No projects found. Click [Folders (F)] above to add project roots.",
         )]
     } else {
         let mut out = Vec::new();
@@ -244,6 +464,7 @@ pub fn render_cockpit(
                         .fg(theme.base.accent)
                         .add_modifier(Modifier::BOLD),
                 ))));
+                item_to_proj_idx.push(None);
                 current_group = Some(&p.group);
             }
 
@@ -278,6 +499,7 @@ pub fn render_cockpit(
                 ));
             }
             out.push(ListItem::new(Line::from(spans)));
+            item_to_proj_idx.push(Some(proj_idx));
         }
         out
     };
@@ -291,7 +513,14 @@ pub fn render_cockpit(
         unique.len()
     };
     let projects_title = if recipe == LayoutRecipe::Solo {
-        format!(" Projects ({}) ", unique_project_count)
+        if !state.has_parent_folders {
+            format!(
+                " Projects ({}) - Click [Folders] to add roots ",
+                unique_project_count
+            )
+        } else {
+            format!(" Projects ({}) ", unique_project_count)
+        }
     } else {
         format!(
             " Projects ({}) -> Pane {} WD ",
@@ -299,14 +528,14 @@ pub fn render_cockpit(
             state.editing_pane + 1
         )
     };
+    let list_block = Block::default()
+        .title(projects_title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.mux.pane_border_inactive));
+    let list_inner = list_block.inner(left_chunks[1]);
     let list = List::new(items)
-        .block(
-            Block::default()
-                .title(projects_title)
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(theme.mux.pane_border_inactive)),
-        )
+        .block(list_block)
         .highlight_style(
             Style::default()
                 .bg(theme.mux.sidebar_bg)
@@ -320,7 +549,39 @@ pub fn render_cockpit(
     }
     frame.render_stateful_widget(list, left_chunks[1], &mut ls);
 
-    // Right Column: Inspector
+    let vis_rows = list_inner.height as usize;
+    let scroll_off = ls.offset();
+    for (row_offset, maybe_proj) in item_to_proj_idx
+        .iter()
+        .skip(scroll_off)
+        .take(vis_rows)
+        .enumerate()
+    {
+        if let Some(proj_idx) = maybe_proj {
+            state.project_row_rects.push((
+                *proj_idx,
+                Rect::new(
+                    list_inner.x,
+                    list_inner.y + row_offset as u16,
+                    list_inner.width,
+                    1,
+                ),
+            ));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new("Projects: Up/Down Select | /: Search | S: Pin | B: Browse | D: Rm Recent")
+            .style(Style::default().fg(theme.base.secondary)),
+        left_chunks[2],
+    );
+
+    // Column Y: Inspector + Local Keybind Bar
+    let right_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(9), Constraint::Length(1)])
+        .split(cols[1]);
+
     let selected_proj = filtered_projects
         .get(
             state
@@ -345,22 +606,26 @@ pub fn render_cockpit(
     };
 
     if recipe == LayoutRecipe::Solo {
-        render_solo_inspector(frame, cols[1], state, pane1_proj, installed, theme);
+        render_solo_inspector(frame, right_chunks[0], state, pane1_proj, installed, theme);
     } else {
-        render_split_inspector(frame, cols[1], state, pane1_proj, installed, theme);
+        render_split_inspector(frame, right_chunks[0], state, pane1_proj, installed, theme);
     }
 
-    // Bottom status bar
-    let default_footer = if recipe != LayoutRecipe::Solo {
-        if state.editing_pane == 1 {
-            "Pane 2 Mode | Up/Down/B: 2nd WD | -/+: Ratio | V: Vert/Horiz | H: Harness | P: Preset | A: Args | X: Reset | Tab: Pane 1 | Enter: Launch"
-        } else {
-            "Up/Down: Select | Tab: Pane 2 | L: Recipe | -/+: Ratio | V: Vert/Horiz | Ctrl+W: New WS | W: Workspaces | Enter: Launch"
-        }
+    let right_local_bar = if recipe == LayoutRecipe::Solo {
+        "Config: H: Agent | P: Preset | A: Args | L: Split | Enter: Launch"
     } else {
-        "Up/Down: Select | /: Search | Ctrl+W: New WS | B: Browse WD | S: Pin | L: Recipe | H: Harness | P: Preset | A: Args | Enter: Launch"
+        "Config: Tab/Click: Pane | L: Recipe | -/+: Ratio | V: Orient | H: Agent | P/A: Args"
     };
-    let footer = state.status_msg.as_deref().unwrap_or(default_footer);
+    frame.render_widget(
+        Paragraph::new(right_local_bar).style(Style::default().fg(theme.base.secondary)),
+        right_chunks[1],
+    );
+
+    // Bottom status bar
+    let footer = state
+        .status_msg
+        .as_deref()
+        .unwrap_or("Click any project, pane card, or toolbar button  |  [Enter] Launch Workspace  |  [?] Quick Guide");
     frame.render_widget(
         Paragraph::new(footer).style(Style::default().fg(theme.base.secondary)),
         root[2],
@@ -386,7 +651,7 @@ fn resolved_pane1_path(state: &CockpitState, proj: &ProjectEntry) -> PathBuf {
 fn render_solo_inspector(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &CockpitState,
+    state: &mut CockpitState,
     pane1_proj: Option<&ProjectEntry>,
     installed: &[InstalledHarness],
     theme: &ResolvedTheme,
@@ -457,13 +722,16 @@ fn render_solo_inspector(
             ]));
             let wd_actions = match &proj.group {
                 ProjectGroup::Pinned => {
-                    "WD Actions: [S] Unpin | [D/Del] Remove | [B] Browse Any WD | [F] Manage"
+                    "WD Actions: [S] Unpin | [D/Del] Remove | [B] Browse Any WD | [F] Folders"
                 }
                 ProjectGroup::Recent => {
-                    "WD Actions: [S] Pin | [D/Del] Remove Recent | [B] Browse Any WD | [F] Manage"
+                    "WD Actions: [S] Pin | [D/Del] Remove Recent | [B] Browse Any WD | [F] Folders"
                 }
                 ProjectGroup::ParentFolder(_) => {
                     "WD Actions: [S] Pin | [B] Browse Any WD | [F] Manage Folders"
+                }
+                ProjectGroup::CurrentDir => {
+                    "WD Actions: Click [Folders (F)] to add project roots for 1-click access"
                 }
             };
             wd_lines.push(Line::from(Span::styled(
@@ -555,40 +823,8 @@ fn render_solo_inspector(
         cards[1],
     );
 
-    // Card 3: Next Steps
-    let next_lines = if is_missing {
-        vec![Line::from(Span::styled(
-            "Resolve the missing directory above ([C] Recreate, [E] Relink, or [D] Remove) before launching.",
-            Style::default().fg(theme.mux.status_waiting),
-        ))]
-    } else {
-        vec![
-            Line::from(Span::styled(
-                "[Enter] Launch Project into Active Workspace",
-                Style::default()
-                    .fg(theme.mux.status_running)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                "[L] Add Split Pane  |  [Ctrl+W] Workspace Wizard  |  [?] Quick Guide",
-                Style::default().fg(theme.base.secondary),
-            )),
-        ]
-    };
-    frame.render_widget(
-        Paragraph::new(next_lines).wrap(Wrap { trim: true }).block(
-            Block::default()
-                .title(" Next Steps ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(if is_missing {
-                    theme.mux.status_waiting
-                } else {
-                    theme.mux.status_running
-                })),
-        ),
-        cards[2],
-    );
+    // Card 3: Next Steps (Clickable Primary Actions)
+    render_next_steps_card(frame, cards[2], state, is_missing, true, theme);
 }
 
 fn render_split_inspector(
@@ -866,39 +1102,104 @@ fn render_split_inspector(
         cards[2],
     );
 
-    // Card 4: Next Steps
-    let next_lines = if is_p1_missing {
-        vec![Line::from(Span::styled(
-            "Resolve the missing directory above before launching this split workspace.",
-            Style::default().fg(theme.mux.status_waiting),
-        ))]
+    // Card 4: Next Steps (Clickable Primary Actions)
+    render_next_steps_card(frame, cards[3], state, is_p1_missing, false, theme);
+}
+
+fn render_next_steps_card(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut CockpitState,
+    is_missing: bool,
+    is_solo: bool,
+    theme: &ResolvedTheme,
+) {
+    let block = Block::default()
+        .title(" Next Steps ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if is_missing {
+            theme.mux.status_waiting
+        } else {
+            theme.mux.status_running
+        }));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if is_missing {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Resolve the missing directory above ([C] Recreate, [E] Relink, or [D] Remove) before launching.",
+                Style::default().fg(theme.mux.status_waiting),
+            )))
+            .wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+
+    let mut btn_spans = Vec::new();
+    let mut bx = inner.x;
+    let by = inner.y;
+
+    let launch_lbl = if is_solo {
+        " [ Launch (Enter) ] "
     } else {
-        vec![
-            Line::from(Span::styled(
-                "[Enter] Launch Split Workspace  |  [Tab] Switch Active Pane (1 <-> 2)",
-                Style::default()
-                    .fg(theme.mux.status_running)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                "[Ctrl+W] Workspace Wizard (1-4 Panes)  |  [W] -> [N] Save Current Pair",
-                Style::default().fg(theme.base.secondary),
-            )),
-        ]
+        " [ Launch Split (Enter) ] "
     };
+    state.launch_btn_rect = Some(push_btn_span(
+        &mut btn_spans,
+        &mut bx,
+        by,
+        launch_lbl,
+        Style::default()
+            .bg(theme.mux.status_running)
+            .fg(theme.base.bg)
+            .add_modifier(Modifier::BOLD),
+    ));
+    btn_spans.push(Span::raw(" "));
+    bx = bx.saturating_add(1);
+
+    let split_lbl = if is_solo {
+        " [+ Split (L)] "
+    } else {
+        " [Layout (L)] "
+    };
+    state.toggle_split_btn_rect = Some(push_btn_span(
+        &mut btn_spans,
+        &mut bx,
+        by,
+        split_lbl,
+        Style::default()
+            .fg(theme.base.primary)
+            .add_modifier(Modifier::BOLD),
+    ));
+    btn_spans.push(Span::raw(" "));
+    bx = bx.saturating_add(1);
+
+    state.new_ws_btn_rect = Some(push_btn_span(
+        &mut btn_spans,
+        &mut bx,
+        by,
+        " [New WS (Ctrl+W)] ",
+        Style::default().fg(theme.base.accent),
+    ));
+
+    let hint_line = if is_solo {
+        Line::from(Span::styled(
+            "Click a button above, pick a project on the left, or press [Enter]",
+            Style::default().fg(theme.base.secondary),
+        ))
+    } else {
+        Line::from(Span::styled(
+            "Click Pane 1 or Pane 2 above to configure each side, then Launch",
+            Style::default().fg(theme.base.secondary),
+        ))
+    };
+
     frame.render_widget(
-        Paragraph::new(next_lines).wrap(Wrap { trim: true }).block(
-            Block::default()
-                .title(" Next Steps ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(if is_p1_missing {
-                    theme.mux.status_waiting
-                } else {
-                    theme.mux.status_running
-                })),
-        ),
-        cards[3],
+        Paragraph::new(vec![Line::from(btn_spans), hint_line]).wrap(Wrap { trim: true }),
+        inner,
     );
 }
 

@@ -93,18 +93,26 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
         summary: "Pair separate repos (e.g. Native App + Companion Website) in one reusable named layout.",
         sections: &[
             (
+                "What a Saved Workspace Captures",
+                &[
+                    "[Save WS] inside Workspace snapshots ALL currently open tabs, splits, and parked sessions.",
+                    "For a clean single-tab workspace, save from Launcher ([W] -> [N] or [New WS (Ctrl+W)]), or close extra tabs [x] before clicking [Save WS].",
+                    "In Workspaces: [Enter] replaces open tabs with the selected workspace; [A] Add appends a different saved workspace's tabs alongside current ones.",
+                ],
+            ),
+            (
                 "Create Without Launching First (Ctrl+W)",
                 &[
-                    "Press Ctrl+W in Cockpit (or [W] -> [C]) to open the Create Workspace Wizard.",
+                    "Press Ctrl+W in Launcher (or [W] -> [C]) to open the Create Workspace Wizard.",
                     "Pick 1 to 4 panes, choose exact ratios, and set each pane's WD & harness.",
                     "Review and press [Enter] to Save & Launch, or [S] to Save Only for later.",
                 ],
             ),
             (
-                "Cockpit Quick Pair & Launcher",
+                "Launcher Quick Pair & Workspaces Modal",
                 &[
-                    "In Cockpit, pick a split [L] recipe and press [Tab] to set Pane 2's WD & agent.",
-                    "Press [W] for the Workspaces Launcher: [Enter] launch, [M] merge, [D] delete.",
+                    "In Launcher, click [+ Split (L)] (or press [L]) and click/Tab to Pane 2 to set its WD & agent.",
+                    "Press [W] for Workspaces: [Enter] launch, [A] add tabs (when another workspace is selected), [D] delete.",
                 ],
             ),
         ],

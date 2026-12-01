@@ -420,7 +420,7 @@ fn integration_ota_update_banner_modal_and_palette() {
     app.screen = AppScreen::Cockpit;
     terminal.draw(|f| app.render(f)).unwrap();
     let cockpit_text = buffer_text(&terminal, 120, 32);
-    assert!(cockpit_text.contains("[Update Available: v9.9.9 - Press U]"));
+    assert!(cockpit_text.contains("[Update v9.9.9 (U)]"));
 
     app.screen = AppScreen::Workspace;
     terminal.draw(|f| app.render(f)).unwrap();
@@ -564,9 +564,9 @@ fn integration_low_friction_wd_management() {
     // Cockpit banner displays quick WD keys cleanly within 120 cols
     terminal.draw(|f| app.render(f)).unwrap();
     let cockpit_text = buffer_text(&terminal, 120, 32);
-    assert!(cockpit_text.contains("[Ctrl+N] New Project"));
-    assert!(cockpit_text.contains("[F] Manage Working Dirs"));
-    assert!(cockpit_text.contains("B: Browse WD"));
+    assert!(cockpit_text.contains("[+ New Project]"));
+    assert!(cockpit_text.contains("[Folders (F)]"));
+    assert!(cockpit_text.contains("B: Browse"));
 
     // select_or_add_working_dir adds & focuses target directory in Cockpit; [S] toggles pin, [D] removes
     app.select_or_add_working_dir(proj_one.clone());
@@ -609,11 +609,35 @@ fn integration_onboarding_path_detection_step() {
     let mut app = App::load_or_init(paths, tx).unwrap();
 
     assert_eq!(app.screen, AppScreen::Onboarding);
-    assert_eq!(app.onboarding.step, OnboardingStep::WelcomePath);
+    assert_eq!(app.onboarding.step, OnboardingStep::Folders);
 
     let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
 
-    // 1. Not in PATH state
+    // 1. Step 1 (Folders) shows padded logo + 3-stage breadcrumb + Folders instructions
+    terminal.draw(|f| app.render(f)).unwrap();
+    let step1_text = buffer_text(&terminal, 110, 32);
+    let rows: Vec<&str> = step1_text.lines().collect();
+    assert!(rows[0].trim().is_empty());
+    assert!(rows[1].contains('█'));
+    assert!(step1_text.contains("1. Setup"));
+    assert!(step1_text.contains("2. Launcher"));
+    assert!(step1_text.contains("3. Workspace"));
+    assert!(step1_text.contains("Step 1 of 3: Project Folders"));
+
+    // Advance Folders -> DefaultHarness -> Ready
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.onboarding.step, OnboardingStep::DefaultHarness);
+
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.onboarding.step, OnboardingStep::Ready);
+
+    // 2. Step 3 (Ready): Not in PATH state
     app.onboarding.path_status = PathCheckStatus {
         exe_dir: Some(dir.path().to_path_buf()),
         in_path: false,
@@ -621,13 +645,10 @@ fn integration_onboarding_path_detection_step() {
     };
     terminal.draw(|f| app.render(f)).unwrap();
     let missing_text = buffer_text(&terminal, 110, 32);
-    let rows: Vec<&str> = missing_text.lines().collect();
-    assert!(rows[0].trim().is_empty());
-    assert!(rows[1].contains('█'));
-    assert!(missing_text.contains("1. CLI & PATH"));
-    assert!(missing_text.contains("NOT currently detected in your system PATH"));
+    assert!(missing_text.contains("Step 3 of 3: Ready to Launch"));
+    assert!(missing_text.contains("not yet in your system PATH"));
 
-    // 2. Detected in PATH state (including added_in_session feedback)
+    // 3. Step 3 (Ready): Detected in PATH state (including added_in_session feedback)
     app.onboarding.path_status = PathCheckStatus {
         exe_dir: Some(dir.path().to_path_buf()),
         in_path: true,
@@ -635,26 +656,20 @@ fn integration_onboarding_path_detection_step() {
     };
     terminal.draw(|f| app.render(f)).unwrap();
     let ok_text = buffer_text(&terminal, 110, 32);
-    assert!(ok_text.contains("[OK] Code SPOG is detected in your system PATH"));
+    assert!(ok_text.contains("[OK] System PATH detected"));
 
-    // 3. Enter -> ParentFolders, Backspace -> WelcomePath, Tab -> ParentFolders
+    // 4. Backspace navigates Ready -> DefaultHarness -> Folders
     app.handle_app_event(AppEvent::Key(KeyEvent::new(
-        KeyCode::Enter,
+        KeyCode::Backspace,
         KeyModifiers::NONE,
     )));
-    assert_eq!(app.onboarding.step, OnboardingStep::ParentFolders);
+    assert_eq!(app.onboarding.step, OnboardingStep::DefaultHarness);
 
     app.handle_app_event(AppEvent::Key(KeyEvent::new(
         KeyCode::Backspace,
         KeyModifiers::NONE,
     )));
-    assert_eq!(app.onboarding.step, OnboardingStep::WelcomePath);
-
-    app.handle_app_event(AppEvent::Key(KeyEvent::new(
-        KeyCode::Tab,
-        KeyModifiers::NONE,
-    )));
-    assert_eq!(app.onboarding.step, OnboardingStep::ParentFolders);
+    assert_eq!(app.onboarding.step, OnboardingStep::Folders);
 }
 
 #[test]
@@ -1257,7 +1272,7 @@ fn integration_horizontal_split_20_80_geometry_and_scrollback() {
     app.workspaces.active_tab_idx = 0;
     app.screen = AppScreen::Workspace;
 
-    let mut terminal = Terminal::new(TestBackend::new(120, 42)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(120, 43)).unwrap();
     terminal.draw(|f| app.render(f)).unwrap();
 
     // Top pane gets ~20% height (8 rows outer -> 6 inner) and bottom gets ~80% (32 rows outer -> 30 inner).
@@ -1286,7 +1301,7 @@ fn integration_horizontal_split_20_80_geometry_and_scrollback() {
 
     // At live tail, earliest lines are outside the 6-row viewport.
     terminal.draw(|f| app.render(f)).unwrap();
-    let live_text = buffer_text(&terminal, 120, 42);
+    let live_text = buffer_text(&terminal, 120, 43);
     assert!(!live_text.contains("line-01"));
 
     // ScrollUp mouse wheel over top pane enters scrollback and updates pane title + visible lines.
@@ -1302,7 +1317,7 @@ fn integration_horizontal_split_20_80_geometry_and_scrollback() {
     assert!(scrolled_offset > 0);
 
     terminal.draw(|f| app.render(f)).unwrap();
-    let scrolled_text = buffer_text(&terminal, 120, 42);
+    let scrolled_text = buffer_text(&terminal, 120, 43);
     assert!(scrolled_text.contains(&format!("[SCROLL +{}]", scrolled_offset)));
 
     // ScrollDown reduces offset toward 0; Shift+End resets cleanly back to live output.
@@ -1338,16 +1353,10 @@ fn integration_onboarding_quick_guide_checklist_and_cockpit_reopen() {
     let mut app = App::load_or_init(paths.clone(), tx).unwrap();
 
     assert_eq!(app.screen, AppScreen::Onboarding);
-    assert_eq!(app.onboarding.step, OnboardingStep::WelcomePath);
+    assert_eq!(app.onboarding.step, OnboardingStep::Folders);
 
-    // Step through Steps 1 -> 5 -> 6 (QuickGuide) via Enter
-    for expected in [
-        OnboardingStep::ParentFolders,
-        OnboardingStep::PinnedPaths,
-        OnboardingStep::DefaultHarness,
-        OnboardingStep::KeymapAndTheme,
-        OnboardingStep::QuickGuide,
-    ] {
+    // Express 3-step progression: Folders -> DefaultHarness -> Ready
+    for expected in [OnboardingStep::DefaultHarness, OnboardingStep::Ready] {
         app.handle_app_event(AppEvent::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
@@ -1356,6 +1365,21 @@ fn integration_onboarding_quick_guide_checklist_and_cockpit_reopen() {
     }
 
     let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    // Clicking [Quick Guide (?)] on Ready step opens interactive QuickGuide modal
+    let guide_rect = app.onboarding.guide_btn_rect.unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: guide_rect.x + 1,
+        row: guide_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(matches!(
+        app.modal,
+        Some(ActiveModal::QuickGuide { selected_idx: 0 })
+    ));
+
     terminal.draw(|f| app.render(f)).unwrap();
     let initial_text = buffer_text(&terminal, 120, 36);
     assert!(initial_text.contains("Topics (0/7 Reviewed)"));
@@ -1367,20 +1391,17 @@ fn integration_onboarding_quick_guide_checklist_and_cockpit_reopen() {
         KeyModifiers::NONE,
     )));
     assert!(app.config.is_guide_topic_reviewed("working_dirs"));
-    assert_eq!(app.onboarding.guide_idx, 0);
 
-    // Jumping with '2' + Enter marks topic 2 and advances to topic 3
+    // Jumping with '2' + Enter marks topic 2 reviewed
     app.handle_app_event(AppEvent::Key(KeyEvent::new(
         KeyCode::Char('2'),
         KeyModifiers::NONE,
     )));
-    assert_eq!(app.onboarding.guide_idx, 1);
     app.handle_app_event(AppEvent::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
     )));
     assert!(app.config.is_guide_topic_reviewed("harnesses"));
-    assert_eq!(app.onboarding.guide_idx, 2);
 
     // Pressing 'a' marks all 7 topics reviewed
     app.handle_app_event(AppEvent::Key(KeyEvent::new(
@@ -1392,7 +1413,13 @@ fn integration_onboarding_quick_guide_checklist_and_cockpit_reopen() {
     assert!(all_text.contains("Topics (7/7 Reviewed)"));
     assert!(all_text.contains("[x] 7. Updates, Themes & Settings"));
 
-    // Pressing 'l' launches Launch Cockpit and persists completion + reviewed topics
+    // Esc closes QuickGuide back to Onboarding Ready, then 'l' finishes into Launcher
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+    )));
+    assert!(app.modal.is_none());
+
     app.handle_app_event(AppEvent::Key(KeyEvent::new(
         KeyCode::Char('l'),
         KeyModifiers::NONE,
@@ -1403,7 +1430,7 @@ fn integration_onboarding_quick_guide_checklist_and_cockpit_reopen() {
     let reloaded = AppConfig::load(&paths).unwrap();
     assert_eq!(reloaded.reviewed_guide_topics.len(), 7);
 
-    // In Cockpit, '?' opens QuickGuide modal cleanly and Esc closes it
+    // In Launcher, '?' opens QuickGuide modal cleanly and Esc closes it
     app.handle_app_event(AppEvent::Key(KeyEvent::new(
         KeyCode::Char('?'),
         KeyModifiers::SHIFT,
@@ -1691,7 +1718,8 @@ fn integration_cockpit_pane_highlight_alignment_and_workspace_save_ui() {
     let ws_text = buffer_text(&terminal, 120, 36);
     assert!(ws_text.contains("[Save WS]"));
     assert!(ws_text.contains("w Save"));
-    assert!(ws_text.contains("Workspaces (S:Save M:Merge)"));
+    assert!(ws_text.contains("Workspaces (S:Save)"));
+    assert!(!ws_text.contains("M:Merge"));
     let save_rect = app.workspace_ui.save_ws_button_rect.unwrap();
 
     // Clicking [Save WS] opens SaveWorkspace pre-filled with active_workspace_name
@@ -1974,4 +2002,309 @@ fn integration_per_project_cockpit_config_isolation_and_fallback_waterfall() {
     )));
     assert_eq!(app.cockpit.selected_recipe(), LayoutRecipe::Solo);
     assert_eq!(app.cockpit.selected_harness_idx, 2); // agy alphabetically first despite idx 2
+}
+
+#[test]
+fn integration_ux_stage_navigation_clickable_launcher_and_workspace_controls() {
+    // 1. Zero-config discovery falls back to ProjectGroup::CurrentDir when no folders/recents exist
+    let empty_cfg = AppConfig::default();
+    let discovered = discover_projects(&empty_cfg);
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].group, ProjectGroup::CurrentDir);
+
+    // 2. App initialized straight into Launcher renders 3-stage pill & local keybind bars
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    paths.ensure_dirs().unwrap();
+    let parent = dir.path().join("workspace_root");
+    let proj_a = parent.join("alpha");
+    fs::create_dir_all(&proj_a).unwrap();
+
+    let cfg = AppConfig {
+        onboarding_complete: true,
+        parent_folders: vec![parent],
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::load_or_init(paths, tx).unwrap();
+    let shell_prog = if cfg!(windows) {
+        PathBuf::from("cmd.exe")
+    } else {
+        PathBuf::from("sh")
+    };
+    app.installed_harnesses = vec![InstalledHarness {
+        def: app.registry.harnesses[0].clone(),
+        resolved: ResolvedCommand {
+            program: shell_prog.clone(),
+            prefix_args: vec![],
+            resolved_path: shell_prog,
+        },
+    }];
+    app.cockpit.selected_harness_idx = 0;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let launcher_text = buffer_text(&terminal, 120, 36);
+    assert!(launcher_text.contains("1. Setup"));
+    assert!(launcher_text.contains("2. Launcher"));
+    assert!(launcher_text.contains("3. Workspace"));
+    assert!(launcher_text.contains("Projects: Up/Down Select"));
+    assert!(launcher_text.contains("Config: H: Agent"));
+    assert!(launcher_text.contains("[Folders (F)]"));
+    assert!(launcher_text.contains("[Quit (Q)]"));
+
+    // 3. Stage breadcrumb navigation: Launcher -> Setup -> Launcher
+    let setup_rect = app.cockpit.setup_nav_rect.unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: setup_rect.x + 1,
+        row: setup_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.screen, AppScreen::Onboarding);
+    assert_eq!(app.onboarding.step, OnboardingStep::Folders);
+
+    terminal.draw(|f| app.render(f)).unwrap();
+    let back_to_launcher = app.onboarding.launcher_nav_rect.unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: back_to_launcher.x + 1,
+        row: back_to_launcher.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.screen, AppScreen::Cockpit);
+
+    // 4. Clickable [Folders (F)], [+ Split (L)], and [Launch (Enter)]
+    terminal.draw(|f| app.render(f)).unwrap();
+    let folders_rect = app.cockpit.folders_btn_rect.unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: folders_rect.x + 1,
+        row: folders_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(matches!(app.modal, Some(ActiveModal::ManageFolders { .. })));
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+    )));
+    assert!(app.modal.is_none());
+
+    assert_eq!(app.cockpit.selected_recipe(), LayoutRecipe::Solo);
+    let split_toggle_rect = app.cockpit.toggle_split_btn_rect.unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: split_toggle_rect.x + 1,
+        row: split_toggle_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_ne!(app.cockpit.selected_recipe(), LayoutRecipe::Solo);
+
+    // Reset back to Solo so launch spawns 1 clean shell pane
+    app.cockpit.selected_recipe_idx = 0;
+    terminal.draw(|f| app.render(f)).unwrap();
+    let launch_rect = app.cockpit.launch_btn_rect.unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: launch_rect.x + 1,
+        row: launch_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.screen, AppScreen::Workspace);
+    assert!(app
+        .workspace_ui
+        .toast
+        .as_deref()
+        .is_some_and(|t| t.contains("Tip: Click top bar buttons")));
+
+    // 5. Workspace renders Menu label + clickable controls on row 0 and tabs on row 1
+    terminal.draw(|f| app.render(f)).unwrap();
+    let ws_text = buffer_text(&terminal, 120, 36);
+    assert!(ws_text.contains("Menu: Ctrl+Space"));
+    assert!(ws_text.contains("[Split]"));
+    assert!(ws_text.contains("[Launcher]"));
+    assert!(ws_text.contains("[Workspace]"));
+    assert!(ws_text.contains("[?]"));
+    assert!(ws_text.contains("Tabs:"));
+    assert_eq!(app.workspace_ui.sidebar_button_rect.unwrap().y, 0);
+    assert_eq!(app.workspace_ui.cockpit_button_rect.unwrap().y, 0);
+    assert_eq!(app.workspace_ui.tab_rects[0].1.y, 1);
+    assert_eq!(app.workspace_ui.new_tab_button_rect.unwrap().y, 1);
+
+    let help_rect = app.workspace_ui.help_button_rect.unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: help_rect.x + 1,
+        row: help_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(matches!(
+        app.modal,
+        Some(ActiveModal::QuickGuide { selected_idx: 0 })
+    ));
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+    )));
+    assert!(app.modal.is_none());
+
+    // 6. Click [Launcher] -> shows 3. Workspace (1 live) -> click back to Workspace
+    let cockpit_rect = app.workspace_ui.cockpit_button_rect.unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: cockpit_rect.x + 1,
+        row: cockpit_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.screen, AppScreen::Cockpit);
+
+    terminal.draw(|f| app.render(f)).unwrap();
+    let live_launcher_text = buffer_text(&terminal, 120, 36);
+    assert!(live_launcher_text.contains("3. Workspace (1 live)"));
+
+    let ws_nav_rect = app.cockpit.workspace_nav_rect.unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: ws_nav_rect.x + 1,
+        row: ws_nav_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.screen, AppScreen::Workspace);
+
+    // 7. Workspaces sidebar shows A:Add only when a different saved workspace is highlighted
+    app.workspaces
+        .save_named_workspace(&app.paths, "ws-two", &app.pool)
+        .unwrap();
+    app.workspaces
+        .save_named_workspace(&app.paths, "ws-one", &app.pool)
+        .unwrap();
+    app.workspaces.active_workspace_name = Some("ws-one".to_string());
+    app.workspace_ui.sidebar_open = true;
+    app.workspace_ui.sidebar_focused = true;
+    app.workspace_ui.sidebar_section = SidebarFocus::Workspaces;
+
+    let named = WorkspaceManager::list_named_workspaces(&app.paths);
+    let ws1_idx = named
+        .iter()
+        .position(|(_, _, s)| s.name == "ws-one")
+        .unwrap()
+        + 1;
+    let ws2_idx = named
+        .iter()
+        .position(|(_, _, s)| s.name == "ws-two")
+        .unwrap()
+        + 1;
+
+    app.workspace_ui.selected_workspace_idx = ws1_idx;
+    terminal.draw(|f| app.render(f)).unwrap();
+    let self_selected_text = buffer_text(&terminal, 120, 36);
+    assert!(self_selected_text.contains("[active]"));
+    assert!(self_selected_text.contains("Workspaces (S:Save)"));
+    assert!(!self_selected_text.contains("A:Add"));
+
+    // Pressing 'a' on the currently active workspace is blocked
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.workspaces.tabs.len(), 1);
+    assert!(app
+        .workspace_ui
+        .toast
+        .as_deref()
+        .is_some_and(|t| t.contains("already active")));
+
+    // Highlighting a different saved workspace reveals A:Add and appends its tabs
+    app.workspace_ui.selected_workspace_idx = ws2_idx;
+    terminal.draw(|f| app.render(f)).unwrap();
+    let other_selected_text = buffer_text(&terminal, 120, 36);
+    assert!(other_selected_text.contains("Workspaces (S:Save A:Add)"));
+
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.workspaces.tabs.len(), 2);
+    assert_eq!(
+        app.workspaces.active_workspace_name.as_deref(),
+        Some("ws-one")
+    );
+
+    // 8. Sidebar rows & [Swap] button switch cleanly between saved workspaces by mouse
+    app.workspace_ui.sidebar_open = true;
+    app.workspace_ui.sidebar_focused = false;
+    app.workspace_ui.selected_workspace_idx = 0;
+    terminal.draw(|f| app.render(f)).unwrap();
+    let ws2_row = app
+        .workspace_ui
+        .sidebar_workspace_row_rects
+        .iter()
+        .find(|(idx, _)| *idx == ws2_idx)
+        .map(|(_, r)| *r)
+        .unwrap();
+    // Single click selects ws-two without replacing open tabs yet, and shows [Swap]/[Add]
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: ws2_row.x + 1,
+        row: ws2_row.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(app.workspace_ui.sidebar_focused);
+    assert_eq!(app.workspace_ui.sidebar_section, SidebarFocus::Workspaces);
+    assert_eq!(app.workspace_ui.selected_workspace_idx, ws2_idx);
+    assert_eq!(app.workspaces.tabs.len(), 2);
+
+    terminal.draw(|f| app.render(f)).unwrap();
+    let swap_btn = app.workspace_ui.sidebar_ws_swap_btn_rect.unwrap();
+    assert!(app.workspace_ui.sidebar_ws_add_btn_rect.is_some());
+
+    // Clicking [Swap] switches active workspace to ws-two
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: swap_btn.x + 1,
+        row: swap_btn.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(
+        app.workspaces.active_workspace_name.as_deref(),
+        Some("ws-two")
+    );
+    assert_eq!(app.workspaces.tabs.len(), 1);
+    assert!(app
+        .workspace_ui
+        .toast
+        .as_deref()
+        .is_some_and(|t| t.contains("Switched to workspace 'ws-two'")));
+
+    // Clicking ws-one twice in sidebar swaps back to ws-one
+    app.workspace_ui.sidebar_open = true;
+    terminal.draw(|f| app.render(f)).unwrap();
+    let ws1_row = app
+        .workspace_ui
+        .sidebar_workspace_row_rects
+        .iter()
+        .find(|(idx, _)| *idx == ws1_idx)
+        .map(|(_, r)| *r)
+        .unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: ws1_row.x + 1,
+        row: ws1_row.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.workspace_ui.selected_workspace_idx, ws1_idx);
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: ws1_row.x + 1,
+        row: ws1_row.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(
+        app.workspaces.active_workspace_name.as_deref(),
+        Some("ws-one")
+    );
+
+    app.pool.kill_all();
 }

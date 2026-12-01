@@ -1,56 +1,54 @@
-use crate::config::{AppConfig, KeymapPreset};
+use crate::config::{normalize_project_key, AppConfig, KeymapPreset};
+use crate::discovery::suggest_common_project_folders;
 use crate::harness::InstalledHarness;
 use crate::path_env::{unix_install_command, PathCheckStatus};
 use crate::theme::{ResolvedTheme, Theme};
-use crate::ui::guide::render_guide_panel;
 use crate::ui::CODE_SPOG_LOGO;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
+use std::collections::HashSet;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnboardingStep {
-    WelcomePath,
-    ParentFolders,
-    PinnedPaths,
+    Folders,
     DefaultHarness,
-    KeymapAndTheme,
-    QuickGuide,
+    Ready,
 }
 
 impl OnboardingStep {
     pub fn index(self) -> usize {
         match self {
-            Self::WelcomePath => 0,
-            Self::ParentFolders => 1,
-            Self::PinnedPaths => 2,
-            Self::DefaultHarness => 3,
-            Self::KeymapAndTheme => 4,
-            Self::QuickGuide => 5,
+            Self::Folders => 0,
+            Self::DefaultHarness => 1,
+            Self::Ready => 2,
         }
     }
 
     pub fn next(self) -> Option<Self> {
         match self {
-            Self::WelcomePath => Some(Self::ParentFolders),
-            Self::ParentFolders => Some(Self::PinnedPaths),
-            Self::PinnedPaths => Some(Self::DefaultHarness),
-            Self::DefaultHarness => Some(Self::KeymapAndTheme),
-            Self::KeymapAndTheme => Some(Self::QuickGuide),
-            Self::QuickGuide => None,
+            Self::Folders => Some(Self::DefaultHarness),
+            Self::DefaultHarness => Some(Self::Ready),
+            Self::Ready => None,
         }
     }
 
     pub fn prev(self) -> Option<Self> {
         match self {
-            Self::WelcomePath => None,
-            Self::ParentFolders => Some(Self::WelcomePath),
-            Self::PinnedPaths => Some(Self::ParentFolders),
-            Self::DefaultHarness => Some(Self::PinnedPaths),
-            Self::KeymapAndTheme => Some(Self::DefaultHarness),
-            Self::QuickGuide => Some(Self::KeymapAndTheme),
+            Self::Folders => None,
+            Self::DefaultHarness => Some(Self::Folders),
+            Self::Ready => Some(Self::DefaultHarness),
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Folders => "Step 1 of 3: Project Folders",
+            Self::DefaultHarness => "Step 2 of 3: Default Agent",
+            Self::Ready => "Step 3 of 3: Ready to Launch",
         }
     }
 }
@@ -58,41 +56,81 @@ impl OnboardingStep {
 #[derive(Debug, Clone)]
 pub struct OnboardingState {
     pub step: OnboardingStep,
-    pub path_input: String,
-    pub editing: bool,
+    pub suggested_folders: Vec<PathBuf>,
     pub selected_idx: usize,
     pub harness_idx: usize,
     pub theme_idx: usize,
-    pub guide_idx: usize,
     pub path_status: PathCheckStatus,
     pub status_msg: Option<String>,
+    pub launcher_nav_rect: Option<Rect>,
+    pub folder_row_rects: Vec<(usize, Rect)>,
+    pub harness_row_rects: Vec<(usize, Rect)>,
+    pub add_folder_btn_rect: Option<Rect>,
+    pub primary_btn_rect: Option<Rect>,
+    pub path_btn_rect: Option<Rect>,
+    pub guide_btn_rect: Option<Rect>,
 }
 
 impl Default for OnboardingState {
     fn default() -> Self {
         Self {
-            step: OnboardingStep::WelcomePath,
-            path_input: String::new(),
-            editing: false,
+            step: OnboardingStep::Folders,
+            suggested_folders: suggest_common_project_folders(),
             selected_idx: 0,
             harness_idx: 0,
             theme_idx: 1,
-            guide_idx: 0,
             path_status: PathCheckStatus::default(),
             status_msg: None,
+            launcher_nav_rect: None,
+            folder_row_rects: Vec::new(),
+            harness_row_rects: Vec::new(),
+            add_folder_btn_rect: None,
+            primary_btn_rect: None,
+            path_btn_rect: None,
+            guide_btn_rect: None,
         }
     }
+}
+
+/// Returns the combined deduplicated folder checklist `(path, is_configured)`.
+pub fn combined_onboarding_folders(
+    config: &AppConfig,
+    suggested: &[PathBuf],
+) -> Vec<(PathBuf, bool)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for p in &config.parent_folders {
+        let key = normalize_project_key(p).to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push((p.clone(), true));
+        }
+    }
+    for p in suggested {
+        let key = normalize_project_key(p).to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push((p.clone(), false));
+        }
+    }
+    out
 }
 
 pub fn render_onboarding(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &OnboardingState,
+    state: &mut OnboardingState,
     config: &AppConfig,
     installed: &[InstalledHarness],
     themes: &[Theme],
     theme: &ResolvedTheme,
 ) {
+    state.launcher_nav_rect = None;
+    state.folder_row_rects.clear();
+    state.harness_row_rects.clear();
+    state.add_folder_btn_rect = None;
+    state.primary_btn_rect = None;
+    state.path_btn_rect = None;
+    state.guide_btn_rect = None;
+
     let base_bg = Block::default().style(Style::default().bg(theme.base.bg).fg(theme.base.text));
     frame.render_widget(base_bg, area);
 
@@ -102,165 +140,176 @@ pub fn render_onboarding(
             Constraint::Length(8),
             Constraint::Length(3),
             Constraint::Min(10),
-            Constraint::Length(2),
+            Constraint::Length(1),
         ])
         .split(area);
 
-    // Header logo (1 blank top row, 6 gradient + shadow logo lines, 1 blank bottom row)
+    // Header logo (1 blank top row, 6 gradient + shadow logo lines)
     let logo = Paragraph::new(build_hero_logo_lines(theme)).alignment(Alignment::Center);
     frame.render_widget(logo, chunks[0]);
 
-    // Step indicator
-    let steps = [
-        "1. CLI & PATH",
-        "2. Folders",
-        "3. Pinned",
-        "4. Harness",
-        "5. Theme",
-        "6. Guide",
-    ];
-    let mut step_spans = Vec::new();
-    for (idx, label) in steps.iter().enumerate() {
-        let active = idx == state.step.index();
-        let style = if active {
+    // Global 3-stage navigation pill + Setup step progress
+    let nav_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.mux.pane_border_inactive));
+    let nav_inner = nav_block.inner(chunks[1]);
+    frame.render_widget(nav_block, chunks[1]);
+
+    let stage1 = " [1. Setup] ";
+    let sep1 = "  >  ";
+    let stage2 = " 2. Launcher ";
+    let sep2 = "  >  ";
+    let stage3 = " 3. Workspace ";
+    let sub = format!("   |   {}", state.step.subtitle());
+    let total_w =
+        (stage1.len() + sep1.len() + stage2.len() + sep2.len() + stage3.len() + sub.len()) as u16;
+    let start_x = nav_inner
+        .x
+        .saturating_add(nav_inner.width.saturating_sub(total_w) / 2);
+    let stage2_x = start_x.saturating_add((stage1.len() + sep1.len()) as u16);
+    if nav_inner.height > 0 {
+        state.launcher_nav_rect = Some(Rect::new(stage2_x, nav_inner.y, stage2.len() as u16, 1));
+    }
+    let nav_line = Line::from(vec![
+        Span::styled(
+            stage1,
             Style::default()
                 .fg(theme.base.bg)
                 .bg(theme.base.primary)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.base.secondary)
-        };
-        step_spans.push(Span::styled(format!(" {} ", label), style));
-        if idx + 1 < steps.len() {
-            step_spans.push(Span::styled(
-                " > ",
-                Style::default().fg(theme.base.secondary),
-            ));
-        }
-    }
-    let stepper = Paragraph::new(Line::from(step_spans))
-        .alignment(Alignment::Center)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(theme.mux.pane_border_inactive)),
-        );
-    frame.render_widget(stepper, chunks[1]);
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(sep1, Style::default().fg(theme.base.secondary)),
+        Span::styled(
+            stage2,
+            Style::default()
+                .fg(theme.base.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(sep2, Style::default().fg(theme.base.secondary)),
+        Span::styled(stage3, Style::default().fg(theme.base.secondary)),
+        Span::styled(sub, Style::default().fg(theme.base.secondary)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(nav_line).alignment(Alignment::Center),
+        nav_inner,
+    );
 
     // Step Body
     let body_block = Block::default()
-        .title(" Onboarding Setup ")
+        .title(format!(" Setup - {} ", state.step.subtitle()))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.mux.pane_border_active))
         .style(Style::default().bg(theme.base.bg).fg(theme.base.text));
 
     match state.step {
-        OnboardingStep::WelcomePath => {
+        OnboardingStep::Folders => {
             let inner = body_block.inner(chunks[2]);
             frame.render_widget(body_block, chunks[2]);
-            let exe_dir_display = state
-                .path_status
-                .exe_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "(unknown)".to_string());
-            let mut lines = vec![
+            let parts = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Min(4),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+
+            let intro = Paragraph::new(vec![
+                Line::from(
+                    "Select folders containing your projects so Launcher lists them automatically for 1-click access.",
+                ),
                 Line::from(Span::styled(
-                    "Code SPOG lets you run CLI coding agents in split panes across any project directory.",
-                    Style::default().fg(theme.base.text),
+                    "Click any row (or press Space) to toggle [x]. You can always add or edit folders later from [Folders (F)].",
+                    Style::default().fg(theme.base.secondary),
                 )),
-                Line::from(vec![
-                    Span::styled(
-                        "Executable Directory: ",
-                        Style::default().fg(theme.base.secondary),
-                    ),
-                    Span::styled(exe_dir_display, Style::default().fg(theme.base.accent)),
-                ]),
-                Line::from(""),
-            ];
-            if state.path_status.in_path {
-                lines.push(Line::from(Span::styled(
-                    "[OK] Code SPOG is detected in your system PATH.",
-                    Style::default()
-                        .fg(theme.mux.status_running)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                lines.push(Line::from(
-                    "You can launch 'code-spog' or 'spog' natively from any directory in your terminal (e.g. 'spog .').",
-                ));
-                if state.path_status.added_in_session {
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(Span::styled(
-                        "Windows User PATH updated! Open a new terminal window for global commands to take effect.",
-                        Style::default().fg(theme.base.primary),
-                    )));
-                }
+            ])
+            .wrap(Wrap { trim: true });
+            frame.render_widget(intro, parts[0]);
+
+            let rows = combined_onboarding_folders(config, &state.suggested_folders);
+            let list_items: Vec<ListItem<'_>> = if rows.is_empty() {
+                vec![ListItem::new(
+                    "No common folders auto-detected. Click [+ Browse / Paste Folder (A)] below or continue to use current folder.",
+                )]
             } else {
-                lines.push(Line::from(Span::styled(
-                    "[!] Code SPOG is NOT currently detected in your system PATH.",
+                rows.iter()
+                    .map(|(p, checked)| {
+                        let mark = if *checked { "[x]" } else { "[ ]" };
+                        let missing = if *checked && !p.is_dir() {
+                            " [MISSING]"
+                        } else {
+                            ""
+                        };
+                        let style = if *checked {
+                            Style::default()
+                                .fg(theme.mux.status_running)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.base.text)
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled(format!("{} ", mark), style),
+                            Span::raw(format!("{}{}", p.to_string_lossy(), missing)),
+                        ]))
+                    })
+                    .collect()
+            };
+            let list = List::new(list_items)
+                .highlight_style(
                     Style::default()
-                        .fg(theme.mux.status_waiting)
+                        .bg(theme.mux.sidebar_bg)
+                        .fg(theme.base.primary)
                         .add_modifier(Modifier::BOLD),
-                )));
-                lines.push(Line::from(
-                    "Adding it lets you type 'code-spog' or 'spog' from any directory in your terminal.",
-                ));
-                lines.push(Line::from(""));
-                if cfg!(windows) {
-                    lines.push(Line::from(Span::styled(
-                        "Press [P] to automatically add this directory to your Windows User PATH.",
-                        Style::default()
-                            .fg(theme.base.primary)
-                            .add_modifier(Modifier::BOLD),
-                    )));
-                } else {
-                    let cmd = state
-                        .path_status
-                        .exe_dir
-                        .as_deref()
-                        .map(unix_install_command)
-                        .unwrap_or_else(|| {
-                            "sudo ln -sf \"$(pwd)/code-spog\" \"$(pwd)/spog\" /usr/local/bin/"
-                                .to_string()
-                        });
-                    lines.push(Line::from(format!("On Linux/macOS, run: {}", cmd)));
-                    lines.push(Line::from(Span::styled(
-                        "Press [P] to copy this command to your clipboard.",
-                        Style::default()
-                            .fg(theme.base.primary)
-                            .add_modifier(Modifier::BOLD),
-                    )));
+                )
+                .highlight_symbol("> ");
+            let mut ls = ListState::default();
+            if !rows.is_empty() {
+                ls.select(Some(state.selected_idx.min(rows.len() - 1)));
+            }
+            frame.render_stateful_widget(list, parts[1], &mut ls);
+            if !rows.is_empty() {
+                let vis = parts[1].height as usize;
+                let off = ls.offset();
+                for (row_offset, idx) in (off..rows.len().min(off + vis)).enumerate() {
+                    state.folder_row_rects.push((
+                        idx,
+                        Rect::new(
+                            parts[1].x,
+                            parts[1].y + row_offset as u16,
+                            parts[1].width,
+                            1,
+                        ),
+                    ));
                 }
             }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "Press [Enter], [Tab], or [N] to continue setup, or [Esc] to skip to Launch Cockpit.",
-                Style::default().fg(theme.mux.status_running),
-            )));
-            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-        }
-        OnboardingStep::ParentFolders => {
-            render_path_step(
-                frame,
-                chunks[2],
-                body_block,
-                "Add directories scanned (depth 1) for coding projects (e.g. C:\\dev\\Projects):",
-                &config.parent_folders,
-                state,
-                theme,
-            );
-        }
-        OnboardingStep::PinnedPaths => {
-            render_path_step(
-                frame,
-                chunks[2],
-                body_block,
-                "Optional: pin standalone project directories (dotfiles, companion sites):",
-                &config.pinned_paths,
-                state,
-                theme,
+
+            let add_label = " [+ Browse / Paste Folder (A)] ";
+            let next_label = " [Next -> (Enter)] ";
+            let btn_y = parts[2].y;
+            let mut bx = parts[2].x;
+            state.add_folder_btn_rect = Some(Rect::new(bx, btn_y, add_label.len() as u16, 1));
+            bx = bx.saturating_add(add_label.len() as u16 + 2);
+            state.primary_btn_rect = Some(Rect::new(bx, btn_y, next_label.len() as u16, 1));
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        add_label,
+                        Style::default()
+                            .fg(theme.base.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(
+                        next_label,
+                        Style::default()
+                            .bg(theme.mux.status_running)
+                            .fg(theme.base.bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ])),
+                parts[2],
             );
         }
         OnboardingStep::DefaultHarness => {
@@ -268,20 +317,24 @@ pub fn render_onboarding(
             frame.render_widget(body_block, chunks[2]);
             let parts = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(3), Constraint::Min(4)])
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Min(4),
+                    Constraint::Length(1),
+                ])
                 .split(inner);
 
             let prompt = Paragraph::new(vec![
                 Line::from(format!(
-                    "Detected {} installed harness(es) on PATH. Pick your default coding agent or shell:",
+                    "Detected {} installed CLI harness(es) on PATH. Pick your default coding agent:",
                     installed.len()
                 )),
                 Line::from(Span::styled(
-                    "Note: You can rotate harnesses anytime in Cockpit [H] or per-pane in Multi-Project Workspaces.",
+                    "Note: Every project remembers its own agent and split layout once launched.",
                     Style::default().fg(theme.base.secondary),
                 )),
             ])
-            .wrap(Wrap { trim: false })
+            .wrap(Wrap { trim: true })
             .style(Style::default().fg(theme.base.text));
             frame.render_widget(prompt, parts[0]);
 
@@ -289,7 +342,7 @@ pub fn render_onboarding(
                 .iter()
                 .map(|h| {
                     ListItem::new(format!(
-                        "{} [{}]",
+                        "{}  ({})",
                         h.def.display_name,
                         h.resolved.resolved_path.display()
                     ))
@@ -308,118 +361,200 @@ pub fn render_onboarding(
                 list_state.select(Some(state.harness_idx.min(installed.len() - 1)));
             }
             frame.render_stateful_widget(list, parts[1], &mut list_state);
+            if !installed.is_empty() {
+                let vis = parts[1].height as usize;
+                let off = list_state.offset();
+                for (row_offset, idx) in (off..installed.len().min(off + vis)).enumerate() {
+                    state.harness_row_rects.push((
+                        idx,
+                        Rect::new(
+                            parts[1].x,
+                            parts[1].y + row_offset as u16,
+                            parts[1].width,
+                            1,
+                        ),
+                    ));
+                }
+            }
+
+            let next_label = " [Next -> (Enter)] ";
+            state.primary_btn_rect = Some(Rect::new(
+                parts[2].x,
+                parts[2].y,
+                next_label.len() as u16,
+                1,
+            ));
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    next_label,
+                    Style::default()
+                        .bg(theme.mux.status_running)
+                        .fg(theme.base.bg)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                parts[2],
+            );
         }
-        OnboardingStep::KeymapAndTheme => {
+        OnboardingStep::Ready => {
             let inner = body_block.inner(chunks[2]);
             frame.render_widget(body_block, chunks[2]);
+            let parts = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(6), Constraint::Length(1)])
+                .split(inner);
+
             let current_theme_name = themes
                 .get(state.theme_idx % themes.len().max(1))
                 .map(|t| t.name.as_str())
                 .unwrap_or("default");
-            let sync_label = if config.theme_sync_code_scaffold {
-                "ON (carry over code-scaffold theme when unpinned)"
+            let selected_agent = installed
+                .get(state.harness_idx.min(installed.len().saturating_sub(1)))
+                .map(|h| h.def.display_name.as_str())
+                .unwrap_or("Auto");
+            let folders_summary = if config.parent_folders.is_empty() {
+                "None configured yet (Launcher opens current folder; click [Folders] anytime)"
+                    .to_string()
             } else {
-                "OFF (standalone)"
+                format!("{} project root(s) configured", config.parent_folders.len())
             };
-            let preset_label = match config.keymap_preset {
-                KeymapPreset::Prefix => "Prefix Mode (Ctrl+Space leader, zero harness collisions)",
-                KeymapPreset::DirectChords => "Direct Chords (Alt+1..9, Ctrl+Shift+P/V/S)",
+            let keymap_label = match config.keymap_preset {
+                KeymapPreset::Prefix => "Prefix (Ctrl+Space menu)",
+                KeymapPreset::DirectChords => "Direct Chords (Alt+keys)",
             };
-            let lines = vec![
+
+            let mut lines = vec![
                 Line::from(vec![
                     Span::styled(
-                        "Keymap Preset [K to toggle]: ",
+                        "Project Folders: ",
+                        Style::default().fg(theme.base.secondary),
+                    ),
+                    Span::styled(folders_summary, Style::default().fg(theme.base.accent)),
+                ]),
+                Line::from(vec![
+                    Span::styled(
+                        "Default Agent:   ",
                         Style::default().fg(theme.base.secondary),
                     ),
                     Span::styled(
-                        preset_label,
+                        selected_agent,
                         Style::default()
                             .fg(theme.base.primary)
                             .add_modifier(Modifier::BOLD),
                     ),
                 ]),
-                Line::from(""),
                 Line::from(vec![
                     Span::styled(
-                        "Theme [T/Left/Right to cycle]: ",
+                        "Theme [T]:       ",
                         Style::default().fg(theme.base.secondary),
                     ),
-                    Span::styled(
-                        current_theme_name,
-                        Style::default()
-                            .fg(theme.base.primary)
-                            .add_modifier(Modifier::BOLD),
-                    ),
+                    Span::styled(current_theme_name, Style::default().fg(theme.base.accent)),
+                    Span::raw("   |   "),
+                    Span::styled("Keymap [K]: ", Style::default().fg(theme.base.secondary)),
+                    Span::styled(keymap_label, Style::default().fg(theme.base.text)),
                 ]),
                 Line::from(""),
-                Line::from(vec![
-                    Span::styled(
-                        "Code-Scaffold Theme Carry-Over [S to toggle]: ",
-                        Style::default().fg(theme.base.secondary),
-                    ),
-                    Span::styled(sync_label, Style::default().fg(theme.base.accent)),
-                ]),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Tip: Prefix Mode (Ctrl+Space leader) avoids overriding CLI agent shortcuts.",
-                    Style::default().fg(theme.base.secondary),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Press [Enter] for the optional Quick Guide (or [L] / [Esc] to jump straight to Cockpit).",
-                    Style::default().fg(theme.mux.status_running),
-                )),
             ];
-            let p = Paragraph::new(lines).wrap(Wrap { trim: false });
-            frame.render_widget(p, inner);
-        }
-        OnboardingStep::QuickGuide => {
-            let guide_block =
-                body_block.title(" Quick Guide (Optional Deep Dive - Press L to Launch Cockpit) ");
-            let inner = guide_block.inner(chunks[2]);
-            frame.render_widget(guide_block, chunks[2]);
-            render_guide_panel(
-                frame,
-                inner,
-                state.guide_idx,
-                &config.reviewed_guide_topics,
-                theme,
-                true,
-            );
+
+            if state.path_status.in_path {
+                lines.push(Line::from(Span::styled(
+                    "[OK] System PATH detected: run 'spog .' or 'code-spog <dir>' from any terminal.",
+                    Style::default()
+                        .fg(theme.mux.status_running)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                if state.path_status.added_in_session {
+                    lines.push(Line::from(Span::styled(
+                        "Windows User PATH updated! Open a new terminal window for global 'spog' access.",
+                        Style::default().fg(theme.base.primary),
+                    )));
+                }
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "[!] Code SPOG is not yet in your system PATH (press [P] or click [Add to PATH] below).",
+                    Style::default()
+                        .fg(theme.mux.status_waiting)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                if !cfg!(windows) {
+                    let cmd = state
+                        .path_status
+                        .exe_dir
+                        .as_deref()
+                        .map(unix_install_command)
+                        .unwrap_or_else(|| {
+                            "sudo ln -sf \"$(pwd)/code-spog\" \"$(pwd)/spog\" /usr/local/bin/"
+                                .to_string()
+                        });
+                    lines.push(Line::from(Span::styled(
+                        format!("Unix install: {}", cmd),
+                        Style::default().fg(theme.base.secondary),
+                    )));
+                }
+            }
+
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), parts[0]);
+
+            let open_label = " [Open Launcher (Enter)] ";
+            let guide_label = " [Quick Guide (?)] ";
+            let path_label = if state.path_status.in_path {
+                None
+            } else if cfg!(windows) {
+                Some(" [Add to PATH (P)] ")
+            } else {
+                Some(" [Copy PATH Cmd (P)] ")
+            };
+
+            let mut bx = parts[1].x;
+            let by = parts[1].y;
+            state.primary_btn_rect = Some(Rect::new(bx, by, open_label.len() as u16, 1));
+            bx = bx.saturating_add(open_label.len() as u16 + 2);
+            let mut btn_spans = vec![
+                Span::styled(
+                    open_label,
+                    Style::default()
+                        .bg(theme.mux.status_running)
+                        .fg(theme.base.bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    guide_label,
+                    Style::default()
+                        .fg(theme.base.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            state.guide_btn_rect = Some(Rect::new(bx, by, guide_label.len() as u16, 1));
+            bx = bx.saturating_add(guide_label.len() as u16 + 2);
+            if let Some(p_lbl) = path_label {
+                state.path_btn_rect = Some(Rect::new(bx, by, p_lbl.len() as u16, 1));
+                btn_spans.push(Span::raw("  "));
+                btn_spans.push(Span::styled(
+                    p_lbl,
+                    Style::default()
+                        .fg(theme.base.primary)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            frame.render_widget(Paragraph::new(Line::from(btn_spans)), parts[1]);
         }
     }
 
     // Footer hints
-    let footer_text = if state.editing {
-        "Type or Ctrl+V paste path | Enter: Add path | Esc: Cancel input".to_string()
-    } else if let Some(msg) = &state.status_msg {
+    let footer_text = if let Some(msg) = &state.status_msg {
         msg.clone()
     } else {
         match state.step {
-            OnboardingStep::WelcomePath => {
-                if state.path_status.in_path {
-                    "Enter/Tab/N: Continue | Esc: Skip to Cockpit".to_string()
-                } else if cfg!(windows) {
-                    "P: Add to User PATH | Enter/Tab/N: Continue | Esc: Skip to Cockpit".to_string()
-                } else {
-                    "P: Copy Install Command | Enter/Tab/N: Continue | Esc: Skip to Cockpit"
-                        .to_string()
-                }
-            }
-            OnboardingStep::ParentFolders | OnboardingStep::PinnedPaths => {
-                "A: Browse / Paste folder | D: Remove selected | Enter/N: Next step | Backspace: Prev | Esc: Skip to Cockpit"
+            OnboardingStep::Folders => {
+                "Space/Click: Toggle folder | A: Browse/Paste | Enter: Next | Esc: Open Launcher"
                     .to_string()
             }
             OnboardingStep::DefaultHarness => {
-                "Up/Down: Choose default | Enter/N: Next step | Backspace: Prev | Esc: Skip to Cockpit"
+                "Up/Down/Click: Choose default | Enter: Next | Backspace: Back | Esc: Open Launcher"
                     .to_string()
             }
-            OnboardingStep::KeymapAndTheme => {
-                "K: Keymap | Left/Right/T: Theme | S: Scaffold Sync | Enter: Quick Guide | L/Esc: Launch Cockpit"
-                    .to_string()
-            }
-            OnboardingStep::QuickGuide => {
-                "Up/Down/1-7: Topic | Space: Toggle [x] | Enter: Mark & Next | A: Toggle All | L/Esc: Launch Cockpit | Backspace: Prev"
+            OnboardingStep::Ready => {
+                "Enter/L: Open Launcher | ?: Quick Guide | P: PATH | T: Theme | K: Keymap | Backspace: Back"
                     .to_string()
             }
         }
@@ -428,78 +563,6 @@ pub fn render_onboarding(
         .alignment(Alignment::Center)
         .style(Style::default().fg(theme.base.secondary));
     frame.render_widget(footer, chunks[3]);
-}
-
-fn render_path_step(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    block: Block<'_>,
-    description: &str,
-    items_paths: &[std::path::PathBuf],
-    state: &OnboardingState,
-    theme: &ResolvedTheme,
-) {
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let parts = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Length(3),
-            Constraint::Min(4),
-        ])
-        .split(inner);
-
-    frame.render_widget(
-        Paragraph::new(description).style(Style::default().fg(theme.base.text)),
-        parts[0],
-    );
-
-    let input_border = if state.editing {
-        theme.base.primary
-    } else {
-        theme.mux.pane_border_inactive
-    };
-    let input_box = Paragraph::new(state.path_input.as_str()).block(
-        Block::default()
-            .title(" Add Directory (Press A) ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(input_border)),
-    );
-    frame.render_widget(input_box, parts[1]);
-    if state.editing {
-        frame.set_cursor(
-            parts[1].x + 1 + state.path_input.len() as u16,
-            parts[1].y + 1,
-        );
-    }
-
-    let list_items: Vec<ListItem<'_>> = if items_paths.is_empty() {
-        vec![ListItem::new(
-            "(none configured yet - press A to browse or paste a path)",
-        )]
-    } else {
-        items_paths
-            .iter()
-            .map(|p| {
-                let prefix = if p.is_dir() { "" } else { "[MISSING] " };
-                ListItem::new(format!("{}{}", prefix, p.to_string_lossy()))
-            })
-            .collect()
-    };
-    let list = List::new(list_items)
-        .highlight_style(
-            Style::default()
-                .bg(theme.mux.sidebar_bg)
-                .fg(theme.base.primary)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("> ");
-    let mut ls = ListState::default();
-    if !items_paths.is_empty() {
-        ls.select(Some(state.selected_idx.min(items_paths.len() - 1)));
-    }
-    frame.render_stateful_widget(list, parts[2], &mut ls);
 }
 
 fn lerp_color(a: Color, b: Color, t: f32) -> Color {

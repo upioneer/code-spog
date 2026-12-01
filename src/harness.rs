@@ -123,6 +123,16 @@ impl HarnessRegistry {
                     existing.display_name = curated.display_name.clone();
                     changed = true;
                 }
+                for preset in curated.recommended_presets {
+                    if !existing
+                        .recommended_presets
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(&preset.name))
+                    {
+                        existing.recommended_presets.push(preset);
+                        changed = true;
+                    }
+                }
                 for opt in curated.flag_schema {
                     if !existing.flag_schema.iter().any(|f| f.flag == opt.flag) {
                         existing.flag_schema.push(opt);
@@ -318,9 +328,24 @@ pub fn curated_harnesses() -> Vec<HarnessDef> {
                     description: "Launch interactive Muse TUI".to_string(),
                 },
                 ArgumentPreset {
+                    name: "YOLO".to_string(),
+                    args: vec!["--yolo".to_string()],
+                    description: "Disable approval & sandbox, trust workspace (this run)"
+                        .to_string(),
+                },
+                ArgumentPreset {
                     name: "Resume Last".to_string(),
                     args: vec!["resume".to_string(), "--last".to_string()],
                     description: "Resume the previous Muse session".to_string(),
+                },
+                ArgumentPreset {
+                    name: "Resume Last (YOLO)".to_string(),
+                    args: vec![
+                        "resume".to_string(),
+                        "--last".to_string(),
+                        "--yolo".to_string(),
+                    ],
+                    description: "Resume the previous Muse session with --yolo".to_string(),
                 },
                 ArgumentPreset {
                     name: "High Effort".to_string(),
@@ -338,6 +363,12 @@ pub fn curated_harnesses() -> Vec<HarnessDef> {
                 FlagOption {
                     flag: "resume --last".to_string(),
                     label: "Resume previous session".to_string(),
+                    kind: FlagKind::Bool,
+                    default_value: None,
+                },
+                FlagOption {
+                    flag: "--yolo".to_string(),
+                    label: "Disable approval & sandbox, trust workspace".to_string(),
                     kind: FlagKind::Bool,
                     default_value: None,
                 },
@@ -1072,6 +1103,39 @@ mod tests {
         reg.find_mut("agy").unwrap().display_name = "My AGY".to_string();
         reg.merge_curated_schemas();
         assert_eq!(reg.find("agy").unwrap().display_name, "My AGY");
+    }
+
+    #[test]
+    fn test_muse_yolo_presets_and_merge_curated_schemas() {
+        let reg = HarnessRegistry::default();
+        let muse = reg.find("muse").unwrap();
+        assert!(muse.flag_schema.iter().any(|f| f.flag == "--yolo"));
+        let yolo_preset = muse
+            .recommended_presets
+            .iter()
+            .find(|p| p.name == "YOLO")
+            .unwrap();
+        assert_eq!(yolo_preset.args, vec!["--yolo"]);
+        let resume_yolo = muse
+            .recommended_presets
+            .iter()
+            .find(|p| p.name == "Resume Last (YOLO)")
+            .unwrap();
+        assert_eq!(resume_yolo.args, vec!["resume", "--last", "--yolo"]);
+
+        // Older harnesses.toml without --yolo presets/flags gets backfilled cleanly.
+        let mut legacy = HarnessRegistry::default();
+        let m = legacy.find_mut("muse").unwrap();
+        m.recommended_presets
+            .retain(|p| p.name != "YOLO" && p.name != "Resume Last (YOLO)");
+        m.flag_schema.retain(|f| f.flag != "--yolo");
+        assert!(legacy.merge_curated_schemas());
+        let migrated = legacy.find("muse").unwrap();
+        assert!(migrated.flag_schema.iter().any(|f| f.flag == "--yolo"));
+        assert!(migrated
+            .recommended_presets
+            .iter()
+            .any(|p| p.name == "Resume Last (YOLO)"));
     }
 
     #[test]

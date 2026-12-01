@@ -83,7 +83,7 @@ pub enum ActiveModal {
 }
 
 pub const PALETTE_COMMANDS: [(&str, &str); 23] = [
-    ("cockpit", "Return to Launch Cockpit"),
+    ("cockpit", "Return to Launcher (Configure & Launch)"),
     ("workspaces", "Open Saved Workspaces Launcher"),
     ("create_workspace", "Create New Workspace (Wizard)"),
     ("guide", "Open Interactive Quick Guide & Shortcuts"),
@@ -392,7 +392,7 @@ pub fn render_modal(
                 ),
                 recents_cap_label,
                 folders_label,
-                "Run Onboarding Wizard Again".to_string(),
+                "Run Setup Wizard Again".to_string(),
                 update_label,
                 path_label,
                 "Quick Guide & Field Reference (Enter to open)".to_string(),

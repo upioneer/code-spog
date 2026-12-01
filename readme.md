@@ -13,23 +13,22 @@ The Single Pane of Glass for CLI Coding Agents.
 
 Code SPOG (`code-spog` and `spog`) is a Windows first (ConPTY), cross platform native Rust terminal multiplexer built specifically for CLI agentic coding workflows. It eliminates multi terminal setup friction and reboot recovery pain while maintaining visual, theme, and lockfile synergy with `code-scaffold`.
 
-![Code SPOG Demo](project_details/changelog/v0.2.1/demo.gif)
+![Code SPOG Demo](project_details/changelog/v0.3.0/demo.gif)
 
-## Key Features (v0.2.1)
+## Key Features (v0.3.0)
 
-* **Per Project Launch Isolation & Five Tier Fallback**: Each project directory remembers its own split layout (`Solo`, `Twin Agents`, `Agent + Utility`), ratio, orientation, and per pane harness settings without carrying splits across unrelated folders, while unconfigured repos default to `Solo (100%)` using onboarding `default_harness`, programmatically detected most recently used CLI, or alphabetical installed fallback.
-
-* **Six Step Onboarding & Interactive Quick Guide (`[?]`)**: Guided first run wizard with CLI PATH setup (`[P]`), theme RGB gradient hero logo, parent folders, pinned paths, default harness selection, keymap and theme preview, and a trackable `[ ]` / `[x]` Quick Guide reference reopenable anytime from Cockpit or Settings.
-* **Launch Cockpit & Compartmentalized Split Inspector**: Fuzzy project discovery grouped by Pinned, capped Recent (`5` by default, configurable `0` to `20`), and full path Parent Folder sections, paired with bordered cards for Split Layout (`20/80` to `80/20` in `5` percent steps, Vertical or Horizontal via `[V]`), active pane click or `[Tab]` editing, `.skills/.lockfile.json` badges, and Next Steps guidance.
-* **Four Step Create Workspace Wizard (`Ctrl+W`)**: Create and save `1` to `4` pane multi project workspaces directly from Cockpit using templates (`Solo`, `Split Vertical`, `Split Horizontal`, `Three Pane Main Left`, `Four Pane Grid`) with per pane directories, harnesses, presets, extra CLI args, and clickable pane tabs.
-* **Interactive Argument Builder (`[A]`) & Custom Presets**: Toggle curated flags, key value flags, and extra arguments per harness and persist custom presets in `harnesses.toml`.
-* **Low Friction Working Directories Manager (`[F]`) & `[B]` Picker**: Three tab manager (`Parent Folders`, `Pinned WDs`, `Recent WDs`), free form paste bar (`Ctrl+V`), `spog <DIR>` positional launch, inline creation, `[MISSING]` repair or relink, `[D]` / `Delete` removal, and `Ctrl+X` clear all recents.
-* **Embedded ConPTY / PTY Multiplexer & Scrollback**: Live terminal sessions backed by `portable-pty` and `vt100` `0.16`, deterministic split geometry, live pane resizing (`]` / `[`), mouse wheel and `Shift+PageUp` / `Shift+PageDown` / `Shift+End` scrollback with `[SCROLL +N]` indicator, clickable `[x]` and middle click tab closing, `[Save WS]` top bar button, and clean exit auto close.
-* **Unified Sessions & Workspaces Sidebar**: Open by default and persisted across restarts in `config.toml`, listing active or parked sessions alongside `Last Session` and named workspaces with load, merge, save (`S`), park, and kill actions.
+* **Three Stage Flow (`1. Setup > 2. Launcher > 3. Workspace`)**: Persistent clickable stage navigation across Setup, Launcher (with live running session count), and the Workspace header so users always know where they are and can move cleanly between configuration and active terminals.
+* **Express Three Step Setup & Zero Config Fallback**: Guided onboarding distilled to `Folders`, `Default Agent`, and `Ready` with auto detected project folder checkboxes, plus automatic current working directory discovery and `spog .` fast launch when no folders are configured yet.
+* **Clickable Launcher & Per Project Config Isolation**: Mouse friendly toolbar (`[Resume]`, `[+ New Project]`, `[Folders]`, `[Workspaces]`, `[Settings]`, `[? Guide]`, `[Quit]`), clickable project rows, clickable Pane 1/2 inspector cards, column local keybind bars, per directory saved split layouts (`Solo`, `Twin Agents`, `Agent + Utility`, `20/80` to `80/20`), `.skills/.lockfile.json` badges, and a five tier harness resolution waterfall.
+* **Four Step Create Workspace Wizard (`Ctrl+W`) & Quick Guide (`[?]`)**: Build and save `1` to `4` pane multi project workspaces directly from Launcher using templates (`Solo`, `Split Vertical`, `Split Horizontal`, `Three Pane Main Left`, `Four Pane Grid`), alongside an interactive `[ ]` / `[x]` Quick Guide explaining working directories, harnesses, and workspace capture scope.
+* **Interactive Argument Builder (`[A]`) & Curated Harness Backfill**: Toggle curated flags, key value flags, and extra arguments per harness, persist custom presets in `harnesses.toml`, and automatically receive new curated presets (including Muse `--yolo` and `muse resume --last --yolo`).
+* **Low Friction Working Directories Manager (`[F]`) & `[B]` Picker**: Three tab manager (`Parent Folders`, `Pinned WDs`, `Recent WDs`), free form paste bar (`Ctrl+V`), inline folder creation, `[MISSING]` repair or relink, `[D]` / `Delete` removal, and `Ctrl+X` clear all recents.
+* **Two Row Workspace Header & Embedded ConPTY / PTY Multiplexer**: Row 0 groups clickable controls (`[=Sidebar]`, `[Split]`, `[Save WS]`, `[Launcher] > [Workspace]`, `[?]`) while Row 1 gives tabs and `[+]` their own unobstructed strip above live `portable-pty` + `vt100` `0.16` panes with scrollback (`Shift+PageUp` / wheel) and `[SCROLL +N]` indicator.
+* **Actionable Sessions & Workspaces Sidebar**: Clickable active/parked sessions and saved workspaces with `[Save]`, `[Swap]`, and `[Add]` (`A:Add`) actions plus active workspace guard rails that block accidental self swaps or self adds.
 * **In Place OTA Self Updater (`--update` / `[U]`) & Dual Binary Parity**: GitHub release checks (`--check`, `--dry-run`), interactive self update progress modal, and atomic sibling `code-spog` / `spog` synchronization.
 * **Smart Clipboard, Greenfield `Ctrl+N` & Cohesive Theme Engine**: PNG bitmap extraction with `paste_template` formatting and TTL cleanup, `code-scaffold` greenfield launch handoff, and all `27` built in RGB themes plus `code-scaffold` theme sync.
 
-![Code SPOG Onboarding](project_details/changelog/v0.2.1/demo_splash.png)
+![Code SPOG Onboarding](project_details/changelog/v0.3.0/demo_splash.png)
 
 ## Supported Release Targets (5 Target Matrix)
 
@@ -49,7 +48,7 @@ Aligned with `code-scaffold`, GitHub Actions compiles both `code-spog` and `spog
 | :--- | :--- | :--- | :--- |
 | OpenCode | `opencode` | `@{path}` | Default, Resume Last, Auto Approve, Mini Mode |
 | Antigravity | `agy` | `@{path}` | Default, Resume Last, Plan Mode, Auto Mode, Skip Permissions |
-| Muse | `muse` | `"{path}"` | Default, Resume Last, High Effort, Max Effort |
+| Muse | `muse` | `"{path}"` | Default, YOLO, Resume Last, Resume Last (YOLO), High Effort, Max Effort |
 | Gemini CLI | `gemini` | `@{path}` | Default, Resume Last, Plan Mode, Auto Edit, YOLO |
 | Claude Code | `claude` | `@{path}` | Default, Resume Last, Plan Mode |
 | OpenAI Codex | `codex` | `@{path}` | Default, Resume Last |
@@ -59,19 +58,20 @@ Aligned with `code-scaffold`, GitHub Actions compiles both `code-spog` and `spog
 
 | Action | Prefix Mode (`Ctrl+Space` then key) | Direct Chords Mode | Mouse / UI Trigger |
 | :--- | :--- | :--- | :--- |
-| Split Vertical | `\|` or `\` | `Alt+\` |  |
+| Split Vertical | `\|` or `\` | `Alt+\` | Click `[Split]` on controls row |
 | Split Horizontal | `_` or `-` | `Alt+-` |  |
 | Resize Focused Pane (`5%`) | `]` / `>` / `+` and `[` / `<` | `Alt+]` / `Alt+=` and `Alt+[` |  |
-| Save Workspace | `w` | `Alt+W` | Click `[Save WS]` on top bar / Sidebar `S` |
+| Save Workspace | `w` | `Alt+W` | Click `[Save WS]` on controls row / Sidebar `[Save]` |
 | Scroll History | `Shift+PageUp` / `PageDown` / `End` | `Shift+PageUp` / `PageDown` / `End` | Mouse wheel over pane |
-| New Tab | `c` or `t` | `Ctrl+Shift+T` | Click `[+]` on top bar |
+| New Tab | `c` or `t` | `Ctrl+Shift+T` | Click `[+]` on tabs row |
 | Close Pane | `x` | `Ctrl+Shift+X` | Auto closes on clean exit (`0`) |
 | Close Tab | `X` |  | Click `[x]` or middle click tab |
-| Jump Tab `1..9` | `1..9` | `Alt+1..9` | Click tab label |
+| Jump Tab `1..9` | `1..9` | `Alt+1..9` | Click tab label on tabs row |
 | Toggle Sidebar | `s` | `Ctrl+Shift+S` | Click `[Sidebar]` / `[=Sidebar]` |
 | Smart Paste | `v` | `Ctrl+Shift+V` | Terminal bracketed paste |
 | Command Palette | `p` | `Ctrl+Shift+P` |  |
-| Launch Cockpit | `k` | `Ctrl+Shift+K` | Click `[Cockpit]` on top bar |
+| Return to Launcher | `k` | `Ctrl+Shift+K` | Click `[Launcher]` on controls row |
+| Quick Guide | Command Palette `guide` |  | Click `[?]` on controls row |
 | Swap Harness | `h` | `Ctrl+Shift+H` |  |
 | Pass Through Mode | `P` (`F12` exits) | `F12` |  |
 
@@ -116,8 +116,8 @@ cargo test --all-features
 
 ## Roadmap & Changelog
 
-* See [roadmap.md](project_details/roadmap.md) for upcoming `v0.3.0` (`code-scaffold` two way handoffs and cross harness context priming) and `v0.4.0` / `v0.5.0` (Agent Chat Room, Agent Boss orchestrator, safety guardrails, and Telegram group bridge).
-* See [v0.2.1 Changelog](project_details/changelog/v0.2.1/readme.md), [v0.2.0 Changelog](project_details/changelog/v0.2.0/readme.md), and [v0.1.0 Changelog](project_details/changelog/v0.1.0/readme.md) for versioned release notes and captures.
+* See [roadmap.md](project_details/roadmap.md) for upcoming `code-scaffold` two way handoffs, cross harness context priming, Agent Chat Room, Boss agent orchestrator, and Telegram headless bridge plans.
+* See [v0.3.0 Changelog](project_details/changelog/v0.3.0/readme.md), [v0.2.1 Changelog](project_details/changelog/v0.2.1/readme.md), [v0.2.0 Changelog](project_details/changelog/v0.2.0/readme.md), and [v0.1.0 Changelog](project_details/changelog/v0.1.0/readme.md) for versioned release notes and captures.
 
 ## Installed Agent Skills
 

@@ -371,12 +371,20 @@ pub fn render_workspaces_launcher(
                 LauncherEntry::LastSession(snap) => {
                     ListItem::new(format!("[R] Last Session ({} panes)", snap.sessions.len()))
                 }
-                LauncherEntry::Named { snap, .. } => ListItem::new(format!(
-                    "[WS] {} ({}t / {}p)",
-                    snap.name,
-                    snap.tabs.len(),
-                    snap.sessions.len()
-                )),
+                LauncherEntry::Named { snap, .. } => {
+                    let active_tag = if workspaces.is_active_workspace_name(&snap.name) {
+                        " [active]"
+                    } else {
+                        ""
+                    };
+                    ListItem::new(format!(
+                        "[WS] {} ({}t / {}p){}",
+                        snap.name,
+                        snap.tabs.len(),
+                        snap.sessions.len(),
+                        active_tag
+                    ))
+                }
             })
             .collect()
     };
@@ -506,10 +514,17 @@ pub fn render_workspaces_launcher(
         frame.set_cursor(chunks[1].x + 1 + off, chunks[1].y + 1);
     }
 
+    let can_add = matches!(
+        selected_entry,
+        Some(LauncherEntry::Named { snap, .. })
+            if !workspaces.tabs.is_empty() && !workspaces.is_active_workspace_name(&snap.name)
+    );
     let default_hint = if state.saving_cockpit {
         "Type workspace name (e.g. 'App + Website') | Enter: Save | Esc: Cancel"
+    } else if can_add {
+        "Enter: Launch | A: Add | C: Create Wizard | N: Save Current Setup | D: Delete Saved | Esc: Close"
     } else {
-        "Enter: Launch | M: Merge | C: Create Wizard | N: Save Current Setup | D: Delete Saved | Esc: Close"
+        "Enter: Launch | C: Create Wizard | N: Save Current Setup | D: Delete Saved | Esc: Close"
     };
     let footer = state.status_msg.as_deref().unwrap_or(default_hint);
     frame.render_widget(

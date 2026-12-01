@@ -65,9 +65,14 @@ pub async fn run() -> Result<()> {
     let (pty_tx, mut pty_rx) = mpsc::unbounded_channel();
     let mut app = App::load_or_init(paths, pty_tx)?;
     if let Some(dir) = initial_dir {
+        let dir_display = dir.display().to_string();
         app.select_or_add_working_dir(dir);
-        if app.config.onboarding_complete {
-            app.screen = crate::app::AppScreen::Cockpit;
+        app.screen = crate::app::AppScreen::Cockpit;
+        if !app.config.onboarding_complete {
+            app.cockpit.status_msg = Some(format!(
+                "Opened {} | Click [1. Setup] or [Folders (F)] anytime to add your project roots.",
+                dir_display
+            ));
         }
     }
     crate::updater::spawn_update_checker(app.update_sender());

@@ -31,7 +31,9 @@ use crate::ui::guide::GUIDE_TOPICS;
 use crate::ui::modals::{
     filtered_palette, render_modal, ActiveModal, ModalRenderCtx, UpdateModalPhase,
 };
-use crate::ui::onboarding::{render_onboarding, OnboardingState, OnboardingStep};
+use crate::ui::onboarding::{
+    combined_onboarding_folders, render_onboarding, OnboardingState, OnboardingStep,
+};
 use crate::ui::workspace_modals::{
     build_launcher_entries, LauncherEntry, SplitWithProjectState, WorkspacesLauncherState,
 };
@@ -87,6 +89,7 @@ pub struct App {
     pub cockpit: CockpitState,
     pub workspace_ui: WorkspaceUiState,
     pub modal: Option<ActiveModal>,
+    pub workspace_tip_shown: bool,
     pub should_quit: bool,
     pub viewport_size: Rect,
     pub update_available: Option<String>,
@@ -190,6 +193,7 @@ impl App {
             cockpit,
             workspace_ui,
             modal: None,
+            workspace_tip_shown: false,
             should_quit: false,
             viewport_size: Rect::new(0, 0, 120, 40),
             update_available: None,
@@ -213,7 +217,7 @@ impl App {
                 render_onboarding(
                     frame,
                     area,
-                    &self.onboarding,
+                    &mut self.onboarding,
                     &self.config,
                     &self.installed_harnesses,
                     &self.all_themes,
@@ -225,6 +229,8 @@ impl App {
                 let filtered = filter_projects(&self.projects, &query);
                 let missing_parents = missing_parent_folders(&self.config);
                 self.cockpit.total_recents = self.config.recent_projects.len();
+                self.cockpit.live_session_count = self.pool.ordered_sessions().len();
+                self.cockpit.has_parent_folders = !self.config.parent_folders.is_empty();
                 render_cockpit(
                     frame,
                     area,
@@ -570,79 +576,47 @@ impl App {
         }
     }
 
+    fn toggle_onboarding_folder_at(&mut self, idx: usize) {
+        let rows = combined_onboarding_folders(&self.config, &self.onboarding.suggested_folders);
+        let Some((path, checked)) = rows.get(idx).cloned() else {
+            return;
+        };
+        let key = normalize_project_key(&path);
+        if checked {
+            self.config
+                .parent_folders
+                .retain(|p| !normalize_project_key(p).eq_ignore_ascii_case(&key));
+            self.onboarding.status_msg = Some(format!("Unchecked {}", path.display()));
+        } else {
+            if !self
+                .config
+                .parent_folders
+                .iter()
+                .any(|p| normalize_project_key(p).eq_ignore_ascii_case(&key))
+            {
+                self.config.parent_folders.push(path.clone());
+            }
+            self.onboarding.status_msg = Some(format!("Selected {}", path.display()));
+        }
+    }
+
+    fn advance_onboarding_step(&mut self) {
+        if self.onboarding.step == OnboardingStep::DefaultHarness {
+            if let Some(h) = self.installed_harnesses.get(self.onboarding.harness_idx) {
+                self.config.default_harness = Some(h.def.id.clone());
+            }
+        }
+        if let Some(next) = self.onboarding.step.next() {
+            self.onboarding.step = next;
+            self.onboarding.selected_idx = 0;
+            self.onboarding.status_msg = None;
+        } else {
+            self.finish_onboarding();
+        }
+    }
+
     fn handle_onboarding_key(&mut self, key: KeyEvent) {
-        if self.onboarding.editing {
-            match key.code {
-                KeyCode::Esc => {
-                    self.onboarding.editing = false;
-                    self.onboarding.path_input.clear();
-                }
-                KeyCode::Enter => {
-                    let raw = self.onboarding.path_input.trim().to_string();
-                    if !raw.is_empty() {
-                        let pb = PathBuf::from(&raw);
-                        if pb.is_dir() {
-                            match self.onboarding.step {
-                                OnboardingStep::ParentFolders => {
-                                    if !self.config.parent_folders.contains(&pb) {
-                                        self.config.parent_folders.push(pb);
-                                    }
-                                    self.onboarding.status_msg = None;
-                                }
-                                OnboardingStep::PinnedPaths => {
-                                    if !self.config.pinned_paths.contains(&pb) {
-                                        self.config.pinned_paths.push(pb);
-                                    }
-                                    self.onboarding.status_msg = None;
-                                }
-                                _ => {}
-                            }
-                            self.onboarding.path_input.clear();
-                            self.onboarding.editing = false;
-                        } else {
-                            self.onboarding.status_msg =
-                                Some(format!("Directory does not exist: {}", raw));
-                        }
-                    } else {
-                        self.onboarding.editing = false;
-                    }
-                }
-                KeyCode::Backspace => {
-                    self.onboarding.path_input.pop();
-                }
-                KeyCode::Char(c) => {
-                    self.onboarding.path_input.push(c);
-                }
-                _ => {}
-            }
-            return;
-        }
-
         if key.kind != KeyEventKind::Press && !matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            return;
-        }
-
-        if self.onboarding.step == OnboardingStep::QuickGuide {
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('l') | KeyCode::Char('L') => {
-                    self.finish_onboarding();
-                }
-                KeyCode::Backspace => {
-                    if let Some(prev) = self.onboarding.step.prev() {
-                        self.onboarding.step = prev;
-                        self.onboarding.selected_idx = 0;
-                        self.onboarding.status_msg = None;
-                    }
-                }
-                _ => {
-                    let mut idx = self.onboarding.guide_idx;
-                    let launch = self.handle_guide_key(&mut idx, key, true);
-                    self.onboarding.guide_idx = idx;
-                    if launch {
-                        self.finish_onboarding();
-                    }
-                }
-            }
             return;
         }
 
@@ -657,77 +631,64 @@ impl App {
                     self.onboarding.status_msg = None;
                 }
             }
+            KeyCode::Char(' ') if self.onboarding.step == OnboardingStep::Folders => {
+                self.toggle_onboarding_folder_at(self.onboarding.selected_idx);
+            }
             KeyCode::Char('a') | KeyCode::Char('A')
-                if matches!(
-                    self.onboarding.step,
-                    OnboardingStep::ParentFolders | OnboardingStep::PinnedPaths
-                ) =>
+                if self.onboarding.step == OnboardingStep::Folders =>
             {
-                let (title, target, seed) = match self.onboarding.step {
-                    OnboardingStep::ParentFolders => (
-                        "Add Parent Folder",
-                        DirectoryPickerTarget::OnboardingParentFolder,
-                        self.config
-                            .parent_folders
-                            .last()
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                            }),
-                    ),
-                    _ => (
-                        "Add Pinned Project Path",
-                        DirectoryPickerTarget::OnboardingPinnedPath,
-                        self.config
-                            .pinned_paths
-                            .last()
-                            .or_else(|| self.config.parent_folders.first())
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                            }),
-                    ),
-                };
+                let seed = self
+                    .config
+                    .parent_folders
+                    .last()
+                    .or_else(|| self.onboarding.suggested_folders.first())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                    });
                 self.onboarding.status_msg = None;
                 self.modal = Some(ActiveModal::DirectoryPicker(Box::new(
-                    DirectoryPickerState::open(title, &seed, target),
+                    DirectoryPickerState::open(
+                        "Add Parent Folder",
+                        &seed,
+                        DirectoryPickerTarget::OnboardingParentFolder,
+                    ),
                 )));
             }
-            KeyCode::Char('d') | KeyCode::Char('D') => match self.onboarding.step {
-                OnboardingStep::ParentFolders if !self.config.parent_folders.is_empty() => {
-                    let idx = self
-                        .onboarding
-                        .selected_idx
-                        .min(self.config.parent_folders.len() - 1);
-                    self.config.parent_folders.remove(idx);
-                    self.onboarding.selected_idx = idx.saturating_sub(1);
+            KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete
+                if self.onboarding.step == OnboardingStep::Folders =>
+            {
+                let rows =
+                    combined_onboarding_folders(&self.config, &self.onboarding.suggested_folders);
+                if let Some((path, checked)) = rows.get(self.onboarding.selected_idx) {
+                    if *checked {
+                        let key = normalize_project_key(path);
+                        self.config
+                            .parent_folders
+                            .retain(|p| !normalize_project_key(p).eq_ignore_ascii_case(&key));
+                        self.onboarding.selected_idx =
+                            self.onboarding.selected_idx.saturating_sub(1);
+                        self.onboarding.status_msg = Some(format!("Removed {}", path.display()));
+                    }
                 }
-                OnboardingStep::PinnedPaths if !self.config.pinned_paths.is_empty() => {
-                    let idx = self
-                        .onboarding
-                        .selected_idx
-                        .min(self.config.pinned_paths.len() - 1);
-                    self.config.pinned_paths.remove(idx);
-                    self.onboarding.selected_idx = idx.saturating_sub(1);
-                }
-                _ => {}
-            },
+            }
             KeyCode::Up => match self.onboarding.step {
                 OnboardingStep::DefaultHarness => {
                     self.onboarding.harness_idx = self.onboarding.harness_idx.saturating_sub(1);
                 }
-                _ => {
+                OnboardingStep::Folders => {
                     self.onboarding.selected_idx = self.onboarding.selected_idx.saturating_sub(1);
                 }
+                OnboardingStep::Ready => {}
             },
             KeyCode::Down => match self.onboarding.step {
-                OnboardingStep::ParentFolders => {
-                    if self.onboarding.selected_idx + 1 < self.config.parent_folders.len() {
-                        self.onboarding.selected_idx += 1;
-                    }
-                }
-                OnboardingStep::PinnedPaths => {
-                    if self.onboarding.selected_idx + 1 < self.config.pinned_paths.len() {
+                OnboardingStep::Folders => {
+                    let count = combined_onboarding_folders(
+                        &self.config,
+                        &self.onboarding.suggested_folders,
+                    )
+                    .len();
+                    if self.onboarding.selected_idx + 1 < count {
                         self.onboarding.selected_idx += 1;
                     }
                 }
@@ -736,18 +697,19 @@ impl App {
                         self.onboarding.harness_idx += 1;
                     }
                 }
-                OnboardingStep::WelcomePath
-                | OnboardingStep::KeymapAndTheme
-                | OnboardingStep::QuickGuide => {}
+                OnboardingStep::Ready => {}
             },
+            KeyCode::Char('?') => {
+                self.modal = Some(ActiveModal::QuickGuide { selected_idx: 0 });
+            }
             KeyCode::Char('p') | KeyCode::Char('P')
-                if self.onboarding.step == OnboardingStep::WelcomePath =>
+                if self.onboarding.step == OnboardingStep::Ready =>
             {
                 let msg = self.handle_add_to_path_action();
                 self.onboarding.status_msg = Some(msg);
             }
             KeyCode::Char('k') | KeyCode::Char('K')
-                if self.onboarding.step == OnboardingStep::KeymapAndTheme =>
+                if self.onboarding.step == OnboardingStep::Ready =>
             {
                 self.config.keymap_preset = match self.config.keymap_preset {
                     KeymapPreset::Prefix => KeymapPreset::DirectChords,
@@ -757,44 +719,26 @@ impl App {
                     KeybindEngine::new(self.config.keymap_preset, &self.config.keybind_overrides);
             }
             KeyCode::Char('s') | KeyCode::Char('S')
-                if self.onboarding.step == OnboardingStep::KeymapAndTheme =>
+                if self.onboarding.step == OnboardingStep::Ready =>
             {
                 self.config.theme_sync_code_scaffold = !self.config.theme_sync_code_scaffold;
                 self.refresh_theme();
             }
             KeyCode::Char('t') | KeyCode::Char('T') | KeyCode::Right
-                if self.onboarding.step == OnboardingStep::KeymapAndTheme =>
+                if self.onboarding.step == OnboardingStep::Ready =>
             {
                 self.cycle_theme(1);
             }
-            KeyCode::Left if self.onboarding.step == OnboardingStep::KeymapAndTheme => {
+            KeyCode::Left if self.onboarding.step == OnboardingStep::Ready => {
                 self.cycle_theme(-1);
             }
             KeyCode::Char('l') | KeyCode::Char('L')
-                if self.onboarding.step == OnboardingStep::KeymapAndTheme =>
+                if self.onboarding.step == OnboardingStep::Ready =>
             {
                 self.finish_onboarding();
             }
-            KeyCode::Tab if self.onboarding.step == OnboardingStep::WelcomePath => {
-                if let Some(next) = self.onboarding.step.next() {
-                    self.onboarding.step = next;
-                    self.onboarding.selected_idx = 0;
-                    self.onboarding.status_msg = None;
-                }
-            }
             KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('N') => {
-                if self.onboarding.step == OnboardingStep::DefaultHarness {
-                    if let Some(h) = self.installed_harnesses.get(self.onboarding.harness_idx) {
-                        self.config.default_harness = Some(h.def.id.clone());
-                    }
-                }
-                if let Some(next) = self.onboarding.step.next() {
-                    self.onboarding.step = next;
-                    self.onboarding.selected_idx = 0;
-                    self.onboarding.status_msg = None;
-                } else {
-                    self.finish_onboarding();
-                }
+                self.advance_onboarding_step();
             }
             _ => {}
         }
@@ -1005,24 +949,7 @@ impl App {
                 }
             }
             KeyCode::Char('l') | KeyCode::Char('L') => {
-                self.cockpit.selected_recipe_idx =
-                    (self.cockpit.selected_recipe_idx + 1) % LayoutRecipe::all().len();
-                let next_recipe = self.cockpit.selected_recipe();
-                if next_recipe == LayoutRecipe::Solo {
-                    if self.cockpit.editing_pane == 1 {
-                        self.cockpit.editing_pane = 0;
-                        if let Some(p1) = self.cockpit.pane1_locked_dir.take() {
-                            let _ = self.focus_project_by_path(&p1);
-                        }
-                    }
-                    self.cockpit.split_ratio = 50;
-                    self.cockpit.pane2 = Pane2Config::default();
-                    self.cockpit.status_msg = None;
-                } else {
-                    self.cockpit.split_ratio = next_recipe.default_ratio();
-                    self.cockpit.status_msg = None;
-                }
-                self.save_current_cockpit_project_config();
+                self.cycle_cockpit_layout_recipe();
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 if self.cockpit.selected_recipe() == LayoutRecipe::Solo {
@@ -1199,6 +1126,27 @@ impl App {
         }
     }
 
+    fn cycle_cockpit_layout_recipe(&mut self) {
+        self.cockpit.selected_recipe_idx =
+            (self.cockpit.selected_recipe_idx + 1) % LayoutRecipe::all().len();
+        let next_recipe = self.cockpit.selected_recipe();
+        if next_recipe == LayoutRecipe::Solo {
+            if self.cockpit.editing_pane == 1 {
+                self.cockpit.editing_pane = 0;
+                if let Some(p1) = self.cockpit.pane1_locked_dir.take() {
+                    let _ = self.focus_project_by_path(&p1);
+                }
+            }
+            self.cockpit.split_ratio = 50;
+            self.cockpit.pane2 = Pane2Config::default();
+            self.cockpit.status_msg = None;
+        } else {
+            self.cockpit.split_ratio = next_recipe.default_ratio();
+            self.cockpit.status_msg = None;
+        }
+        self.save_current_cockpit_project_config();
+    }
+
     fn set_cockpit_editing_pane(&mut self, target_pane: usize) {
         if self.cockpit.selected_recipe() == LayoutRecipe::Solo {
             return;
@@ -1287,9 +1235,15 @@ impl App {
         let Some(proj) = self.selected_cockpit_project_clone() else {
             return;
         };
-        if !proj.missing && matches!(proj.group, ProjectGroup::ParentFolder(_)) {
+        if !proj.missing
+            && matches!(
+                proj.group,
+                ProjectGroup::ParentFolder(_) | ProjectGroup::CurrentDir
+            )
+        {
             self.cockpit.status_msg = Some(
-                "Discovered via parent folder; press [F] to manage parent folders".to_string(),
+                "Discovered via parent or workspace folder; press [F] to manage parent folders"
+                    .to_string(),
             );
             return;
         }
@@ -1604,42 +1558,21 @@ impl App {
             KeyCode::Enter => {
                 match self.workspace_ui.sidebar_section {
                     SidebarFocus::Sessions => {
-                        if let Some(sess) = self
-                            .pool
-                            .ordered_sessions()
-                            .get(self.workspace_ui.selected_session_idx)
-                        {
-                            let id = sess.id.clone();
-                            let title = sess.title.clone();
-                            if !self.workspaces.focus_session(&id) {
-                                self.workspaces.unpark_to_new_tab(id, title);
-                                self.sync_pane_sizes();
-                            }
-                            self.workspace_ui.sidebar_focused = false;
-                            self.persist_last_session();
-                        }
+                        let idx = self.workspace_ui.selected_session_idx;
+                        self.activate_sidebar_session(idx);
                     }
                     SidebarFocus::Workspaces => {
                         let idx = self.workspace_ui.selected_workspace_idx;
-                        if idx == 0 {
-                            let _ = self.resume_last_session();
-                        } else if let Some((_, _, snap)) = ws_list.get(idx - 1) {
-                            let _ = self.apply_snapshot(snap.clone(), false);
-                        }
-                        self.workspace_ui.sidebar_focused = false;
+                        self.swap_to_sidebar_workspace(idx);
                     }
                 }
                 true
             }
-            KeyCode::Char('m') | KeyCode::Char('M')
+            KeyCode::Char('a') | KeyCode::Char('A')
                 if self.workspace_ui.sidebar_section == SidebarFocus::Workspaces =>
             {
                 let idx = self.workspace_ui.selected_workspace_idx;
-                if idx > 0 {
-                    if let Some((_, _, snap)) = ws_list.get(idx - 1) {
-                        let _ = self.apply_snapshot(snap.clone(), true);
-                    }
-                }
+                self.add_sidebar_workspace(idx);
                 true
             }
             KeyCode::Char('s') | KeyCode::Char('S')
@@ -1978,7 +1911,7 @@ impl App {
                     }
                     7 => {
                         keep_modal = false;
-                        self.onboarding.step = OnboardingStep::WelcomePath;
+                        self.onboarding.step = OnboardingStep::Folders;
                         self.onboarding.path_status = detect_current_exe_path_status();
                         self.onboarding.status_msg = None;
                         self.screen = AppScreen::Onboarding;
@@ -3156,21 +3089,15 @@ impl App {
             return;
         }
 
-        if self.screen == AppScreen::Cockpit {
+        if self.screen == AppScreen::Onboarding {
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                if let Some(r1) = self.cockpit.pane1_card_rect {
-                    if rect_contains(r1, mouse.column, mouse.row) {
-                        self.set_cockpit_editing_pane(0);
-                        return;
-                    }
-                }
-                if let Some(r2) = self.cockpit.pane2_card_rect {
-                    if rect_contains(r2, mouse.column, mouse.row) {
-                        self.set_cockpit_editing_pane(1);
-                        return;
-                    }
-                }
+                self.handle_onboarding_mouse(mouse.column, mouse.row);
             }
+            return;
+        }
+
+        if self.screen == AppScreen::Cockpit {
+            self.handle_cockpit_mouse(mouse);
             return;
         }
 
@@ -3206,6 +3133,12 @@ impl App {
                     return;
                 }
             }
+            if let Some(split_rect) = self.workspace_ui.split_button_rect {
+                if rect_contains(split_rect, mouse.column, mouse.row) {
+                    self.execute_action(Action::SplitVertical);
+                    return;
+                }
+            }
             if let Some(save_rect) = self.workspace_ui.save_ws_button_rect {
                 if rect_contains(save_rect, mouse.column, mouse.row) {
                     self.execute_action(Action::SaveWorkspace);
@@ -3215,6 +3148,12 @@ impl App {
             if let Some(cockpit_rect) = self.workspace_ui.cockpit_button_rect {
                 if rect_contains(cockpit_rect, mouse.column, mouse.row) {
                     self.execute_action(Action::OpenCockpit);
+                    return;
+                }
+            }
+            if let Some(help_rect) = self.workspace_ui.help_button_rect {
+                if rect_contains(help_rect, mouse.column, mouse.row) {
+                    self.modal = Some(ActiveModal::QuickGuide { selected_idx: 0 });
                     return;
                 }
             }
@@ -3234,7 +3173,7 @@ impl App {
             }
             if let Some(sb_area) = self.workspace_ui.sidebar_area {
                 if rect_contains(sb_area, mouse.column, mouse.row) {
-                    self.workspace_ui.sidebar_focused = true;
+                    self.handle_sidebar_mouse(mouse.column, mouse.row);
                     return;
                 }
             }
@@ -3247,6 +3186,37 @@ impl App {
                     break;
                 }
             }
+        }
+
+        if matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) && self
+            .workspace_ui
+            .sidebar_area
+            .is_some_and(|r| rect_contains(r, mouse.column, mouse.row))
+        {
+            let is_down = mouse.kind == MouseEventKind::ScrollDown;
+            if self
+                .workspace_ui
+                .sidebar_workspaces_area
+                .is_some_and(|r| rect_contains(r, mouse.column, mouse.row))
+            {
+                let ws_len = WorkspaceManager::list_named_workspaces(&self.paths).len();
+                self.workspace_ui.selected_workspace_idx = if is_down {
+                    (self.workspace_ui.selected_workspace_idx + 1).min(ws_len)
+                } else {
+                    self.workspace_ui.selected_workspace_idx.saturating_sub(1)
+                };
+            } else {
+                let sess_len = self.pool.ordered_sessions().len();
+                self.workspace_ui.selected_session_idx = if is_down {
+                    (self.workspace_ui.selected_session_idx + 1).min(sess_len.saturating_sub(1))
+                } else {
+                    self.workspace_ui.selected_session_idx.saturating_sub(1)
+                };
+            }
+            return;
         }
 
         // Route wheel scrolling & mouse events to the pane under the pointer.
@@ -3310,6 +3280,431 @@ impl App {
                 }
                 break;
             }
+        }
+    }
+
+    fn handle_onboarding_mouse(&mut self, col: u16, row: u16) {
+        if self
+            .onboarding
+            .launcher_nav_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.finish_onboarding();
+            return;
+        }
+        if self.onboarding.step == OnboardingStep::Folders {
+            if let Some((idx, _)) = self
+                .onboarding
+                .folder_row_rects
+                .iter()
+                .find(|(_, r)| rect_contains(*r, col, row))
+                .copied()
+            {
+                self.onboarding.selected_idx = idx;
+                self.toggle_onboarding_folder_at(idx);
+                return;
+            }
+            if self
+                .onboarding
+                .add_folder_btn_rect
+                .is_some_and(|r| rect_contains(r, col, row))
+            {
+                let seed = self
+                    .config
+                    .parent_folders
+                    .last()
+                    .or_else(|| self.onboarding.suggested_folders.first())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                    });
+                self.onboarding.status_msg = None;
+                self.modal = Some(ActiveModal::DirectoryPicker(Box::new(
+                    DirectoryPickerState::open(
+                        "Add Parent Folder",
+                        &seed,
+                        DirectoryPickerTarget::OnboardingParentFolder,
+                    ),
+                )));
+                return;
+            }
+        }
+        if self.onboarding.step == OnboardingStep::DefaultHarness {
+            if let Some((idx, _)) = self
+                .onboarding
+                .harness_row_rects
+                .iter()
+                .find(|(_, r)| rect_contains(*r, col, row))
+                .copied()
+            {
+                self.onboarding.harness_idx = idx;
+                if let Some(h) = self.installed_harnesses.get(idx) {
+                    self.config.default_harness = Some(h.def.id.clone());
+                }
+                return;
+            }
+        }
+        if self
+            .onboarding
+            .primary_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.advance_onboarding_step();
+            return;
+        }
+        if self
+            .onboarding
+            .path_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            let msg = self.handle_add_to_path_action();
+            self.onboarding.status_msg = Some(msg);
+            return;
+        }
+        if self
+            .onboarding
+            .guide_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.modal = Some(ActiveModal::QuickGuide { selected_idx: 0 });
+        }
+    }
+
+    fn handle_cockpit_mouse(&mut self, mouse: MouseEvent) {
+        let col = mouse.column;
+        let row = mouse.row;
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.cockpit.selected_project_idx =
+                    self.cockpit.selected_project_idx.saturating_sub(1);
+                self.sync_active_cockpit_pane_for_selection();
+                return;
+            }
+            MouseEventKind::ScrollDown => {
+                let filtered_len =
+                    filter_projects(&self.projects, &self.cockpit.search_query).len();
+                if self.cockpit.selected_project_idx + 1 < filtered_len {
+                    self.cockpit.selected_project_idx += 1;
+                    self.sync_active_cockpit_pane_for_selection();
+                }
+                return;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return,
+        }
+
+        if self
+            .cockpit
+            .setup_nav_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.onboarding.step = OnboardingStep::Folders;
+            self.onboarding.path_status = detect_current_exe_path_status();
+            self.onboarding.status_msg = None;
+            self.screen = AppScreen::Onboarding;
+            return;
+        }
+        if self
+            .cockpit
+            .workspace_nav_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            if !self.workspaces.tabs.is_empty() {
+                self.enter_workspace_screen();
+            } else {
+                self.cockpit.status_msg = Some(
+                    "No live sessions yet; click [Launch (Enter)] or [Resume (R)] to enter Workspace."
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        if self
+            .cockpit
+            .update_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            if self.update_available.is_some() {
+                self.start_in_place_update();
+            } else {
+                self.open_update_check_modal();
+            }
+            return;
+        }
+        if self
+            .cockpit
+            .resume_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            if let Err(err) = self.resume_last_session() {
+                self.cockpit.status_msg = Some(format!("Resume failed: {}", err));
+            }
+            return;
+        }
+        if self
+            .cockpit
+            .new_project_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.open_new_project_modal();
+            return;
+        }
+        if self
+            .cockpit
+            .folders_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.modal = Some(ActiveModal::ManageFolders {
+                section: 0,
+                selected_idx: 0,
+                return_to_settings: false,
+                status_msg: None,
+            });
+            return;
+        }
+        if self
+            .cockpit
+            .workspaces_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.modal = Some(ActiveModal::WorkspacesLauncher(Box::default()));
+            return;
+        }
+        if self
+            .cockpit
+            .settings_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.modal = Some(ActiveModal::Settings { selected_row: 0 });
+            return;
+        }
+        if self
+            .cockpit
+            .guide_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.modal = Some(ActiveModal::QuickGuide { selected_idx: 0 });
+            return;
+        }
+        if self
+            .cockpit
+            .quit_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.should_quit = true;
+            return;
+        }
+        if self
+            .cockpit
+            .search_box_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.cockpit.search_active = true;
+            return;
+        }
+        if let Some((idx, _)) = self
+            .cockpit
+            .project_row_rects
+            .iter()
+            .find(|(_, r)| rect_contains(*r, col, row))
+            .copied()
+        {
+            self.cockpit.search_active = false;
+            self.cockpit.selected_project_idx = idx;
+            self.sync_active_cockpit_pane_for_selection();
+            return;
+        }
+        if let Some(r1) = self.cockpit.pane1_card_rect {
+            if rect_contains(r1, col, row) {
+                self.set_cockpit_editing_pane(0);
+                return;
+            }
+        }
+        if let Some(r2) = self.cockpit.pane2_card_rect {
+            if rect_contains(r2, col, row) {
+                self.set_cockpit_editing_pane(1);
+                return;
+            }
+        }
+        if self
+            .cockpit
+            .launch_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            if let Err(err) = self.launch_selected_cockpit_project() {
+                self.cockpit.status_msg = Some(format!("Launch failed: {}", err));
+            }
+            return;
+        }
+        if self
+            .cockpit
+            .toggle_split_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.cycle_cockpit_layout_recipe();
+            return;
+        }
+        if self
+            .cockpit
+            .new_ws_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.open_workspace_wizard(false);
+        }
+    }
+
+    fn activate_sidebar_session(&mut self, idx: usize) {
+        if let Some(sess) = self.pool.ordered_sessions().get(idx) {
+            let id = sess.id.clone();
+            let title = sess.title.clone();
+            if !self.workspaces.focus_session(&id) {
+                self.workspaces.unpark_to_new_tab(id, title);
+                self.sync_pane_sizes();
+            }
+            self.workspace_ui.sidebar_focused = false;
+            self.persist_last_session();
+        }
+    }
+
+    fn swap_to_sidebar_workspace(&mut self, idx: usize) {
+        if idx == 0 {
+            if let Err(err) = self.resume_last_session() {
+                self.workspace_ui.toast = Some(format!("Swap failed: {}", err));
+            } else {
+                self.workspace_ui.sidebar_focused = false;
+            }
+            return;
+        }
+        let ws_list = WorkspaceManager::list_named_workspaces(&self.paths);
+        if let Some((_, _, snap)) = ws_list.get(idx - 1) {
+            if self.workspaces.is_active_workspace_name(&snap.name) {
+                self.workspace_ui.toast =
+                    Some(format!("Workspace '{}' is already active.", snap.name));
+                return;
+            }
+            match self.apply_snapshot(snap.clone(), false) {
+                Ok(()) => {
+                    self.workspace_ui.toast =
+                        Some(format!("Switched to workspace '{}'", snap.name));
+                    self.workspace_ui.sidebar_focused = false;
+                }
+                Err(err) => {
+                    self.workspace_ui.toast = Some(format!("Swap failed: {}", err));
+                }
+            }
+        }
+    }
+
+    fn add_sidebar_workspace(&mut self, idx: usize) {
+        if idx == 0 {
+            self.workspace_ui.toast =
+                Some("Highlight a different saved workspace to add its tabs.".to_string());
+            return;
+        }
+        let ws_list = WorkspaceManager::list_named_workspaces(&self.paths);
+        if let Some((_, _, snap)) = ws_list.get(idx - 1) {
+            if self.workspaces.is_active_workspace_name(&snap.name) {
+                self.workspace_ui.toast = Some(format!(
+                    "Workspace '{}' is already active; highlight a different workspace to add.",
+                    snap.name
+                ));
+            } else if let Err(err) = self.apply_snapshot(snap.clone(), true) {
+                self.workspace_ui.toast = Some(format!("Add failed: {}", err));
+            } else {
+                self.workspace_ui.toast =
+                    Some(format!("Added tabs from workspace '{}'", snap.name));
+                self.workspace_ui.sidebar_focused = false;
+            }
+        }
+    }
+
+    fn handle_sidebar_mouse(&mut self, col: u16, row: u16) {
+        if self
+            .workspace_ui
+            .sidebar_ws_save_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.execute_action(Action::SaveWorkspace);
+            return;
+        }
+        if self
+            .workspace_ui
+            .sidebar_ws_swap_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            let idx = self.workspace_ui.selected_workspace_idx;
+            self.swap_to_sidebar_workspace(idx);
+            return;
+        }
+        if self
+            .workspace_ui
+            .sidebar_ws_add_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            let idx = self.workspace_ui.selected_workspace_idx;
+            self.add_sidebar_workspace(idx);
+            return;
+        }
+        if let Some((idx, _)) = self
+            .workspace_ui
+            .sidebar_session_row_rects
+            .iter()
+            .find(|(_, r)| rect_contains(*r, col, row))
+            .copied()
+        {
+            self.workspace_ui.sidebar_section = SidebarFocus::Sessions;
+            self.workspace_ui.selected_session_idx = idx;
+            self.activate_sidebar_session(idx);
+            return;
+        }
+        if let Some((idx, _)) = self
+            .workspace_ui
+            .sidebar_workspace_row_rects
+            .iter()
+            .find(|(_, r)| rect_contains(*r, col, row))
+            .copied()
+        {
+            let already_highlighted = self.workspace_ui.sidebar_focused
+                && self.workspace_ui.sidebar_section == SidebarFocus::Workspaces
+                && self.workspace_ui.selected_workspace_idx == idx;
+            self.workspace_ui.sidebar_focused = true;
+            self.workspace_ui.sidebar_section = SidebarFocus::Workspaces;
+            self.workspace_ui.selected_workspace_idx = idx;
+            if already_highlighted {
+                self.swap_to_sidebar_workspace(idx);
+            } else if idx == 0 {
+                self.workspace_ui.toast = Some(
+                    "Selected Last Session; click again, click [Swap], or press Enter to load."
+                        .to_string(),
+                );
+            } else {
+                let ws_list = WorkspaceManager::list_named_workspaces(&self.paths);
+                if let Some((_, _, snap)) = ws_list.get(idx - 1) {
+                    if !self.workspaces.is_active_workspace_name(&snap.name) {
+                        self.workspace_ui.toast = Some(format!(
+                            "Click again, click [Swap], or press Enter to switch to '{}'",
+                            snap.name
+                        ));
+                    } else {
+                        self.workspace_ui.toast = None;
+                    }
+                }
+            }
+            return;
+        }
+        self.workspace_ui.sidebar_focused = true;
+        if self
+            .workspace_ui
+            .sidebar_workspaces_area
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.workspace_ui.sidebar_section = SidebarFocus::Workspaces;
+        } else if self
+            .workspace_ui
+            .sidebar_sessions_area
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.workspace_ui.sidebar_section = SidebarFocus::Sessions;
         }
     }
 
@@ -4101,8 +4496,7 @@ impl App {
             self.workspaces.active_tab_idx = self.workspaces.tabs.len() - 1;
         }
         self.workspace_ui.sidebar_focused = false;
-        self.screen = AppScreen::Workspace;
-        self.sync_pane_sizes();
+        self.enter_workspace_screen();
         self.persist_last_session();
         self.workspace_ui.toast = Some(format!(
             "Split with {} ({})",
@@ -4197,22 +4591,35 @@ impl App {
                         Some("Only saved named workspaces can be deleted here.".to_string());
                 }
             }
-            KeyCode::Char('m') | KeyCode::Char('M') => match entries.get(ws.selected_idx) {
-                Some(LauncherEntry::LastSession(snap))
-                | Some(LauncherEntry::Named { snap, .. }) => {
-                    match self.apply_snapshot(snap.clone(), true) {
-                        Ok(()) => return false,
-                        Err(err) => ws.status_msg = Some(format!("Merge failed: {}", err)),
+            KeyCode::Char('a') | KeyCode::Char('A') => match entries.get(ws.selected_idx) {
+                Some(LauncherEntry::Named { snap, .. }) => {
+                    if self.workspaces.tabs.is_empty() {
+                        ws.status_msg =
+                            Some("No active workspace yet; press Enter to launch.".to_string());
+                    } else if self.workspaces.is_active_workspace_name(&snap.name) {
+                        ws.status_msg = Some(format!(
+                            "Workspace '{}' is already active; highlight a different workspace to add.",
+                            snap.name
+                        ));
+                    } else {
+                        match self.apply_snapshot(snap.clone(), true) {
+                            Ok(()) => {
+                                self.workspace_ui.toast =
+                                    Some(format!("Added tabs from workspace '{}'", snap.name));
+                                return false;
+                            }
+                            Err(err) => ws.status_msg = Some(format!("Add failed: {}", err)),
+                        }
                     }
                 }
                 _ => {
-                    ws.status_msg = Some("Select a saved workspace to merge.".to_string());
+                    ws.status_msg =
+                        Some("Highlight a different saved workspace to add its tabs.".to_string());
                 }
             },
             KeyCode::Enter => match entries.get(ws.selected_idx) {
                 Some(LauncherEntry::ActiveTabs { .. }) => {
-                    self.screen = AppScreen::Workspace;
-                    self.sync_pane_sizes();
+                    self.enter_workspace_screen();
                     return false;
                 }
                 Some(LauncherEntry::LastSession(snap))
@@ -4730,8 +5137,7 @@ impl App {
         self.workspaces.active_tab_idx = self.workspaces.tabs.len() - 1;
         self.workspace_ui.sidebar_open = self.config.sidebar_open;
         self.workspace_ui.sidebar_focused = false;
-        self.screen = AppScreen::Workspace;
-        self.sync_pane_sizes();
+        self.enter_workspace_screen();
         self.persist_last_session();
         Ok(())
     }
@@ -4810,8 +5216,7 @@ impl App {
         self.workspaces.active_tab_idx = self.workspaces.tabs.len() - 1;
         self.workspace_ui.sidebar_open = self.config.sidebar_open;
         self.workspace_ui.sidebar_focused = false;
-        self.screen = AppScreen::Workspace;
-        self.sync_pane_sizes();
+        self.enter_workspace_screen();
         self.persist_last_session();
         Ok(())
     }
@@ -5004,17 +5409,18 @@ impl App {
         } else if !self.workspaces.tabs.is_empty() {
             self.workspaces.active_tab_idx = self.workspaces.tabs.len() - 1;
         }
-        self.workspaces.active_workspace_name = Some(snap.name);
+        if !merge || self.workspaces.active_workspace_name.is_none() {
+            self.workspaces.active_workspace_name = Some(snap.name);
+        }
         self.workspace_ui.sidebar_open = self.config.sidebar_open;
         self.workspace_ui.sidebar_focused = false;
-        self.screen = AppScreen::Workspace;
+        self.enter_workspace_screen();
         if missing_dirs > 0 {
             self.workspace_ui.toast = Some(format!(
                 "Warning: {} restored session dir(s) missing on disk; fell back to cwd",
                 missing_dirs
             ));
         }
-        self.sync_pane_sizes();
         self.persist_last_session();
         Ok(())
     }
@@ -5056,11 +5462,21 @@ impl App {
         });
         self.workspaces.active_tab_idx = self.workspaces.tabs.len() - 1;
         self.workspace_ui.sidebar_focused = false;
-        self.screen = AppScreen::Workspace;
-        self.sync_pane_sizes();
+        self.enter_workspace_screen();
         self.persist_last_session();
         self.workspace_ui.toast = Some(format!("Opened WD: {}", cleaned.display()));
         Ok(())
+    }
+
+    fn enter_workspace_screen(&mut self) {
+        self.screen = AppScreen::Workspace;
+        if !self.workspace_tip_shown && self.workspace_ui.toast.is_none() {
+            self.workspace_ui.toast = Some(
+                "Tip: Click top bar buttons or press Ctrl+Space -> ? for controls".to_string(),
+            );
+        }
+        self.workspace_tip_shown = true;
+        self.sync_pane_sizes();
     }
 
     fn sync_pane_sizes(&mut self) {
@@ -5071,7 +5487,7 @@ impl App {
         let body_h = self
             .viewport_size
             .height
-            .saturating_sub(1 + reserved_bottom);
+            .saturating_sub(2 + reserved_bottom);
         let sidebar_w = if self.workspace_ui.sidebar_open && self.viewport_size.width >= 48 {
             32
         } else {
@@ -5079,7 +5495,7 @@ impl App {
         };
         let viewport = Rect::new(
             sidebar_w,
-            1,
+            2,
             self.viewport_size.width.saturating_sub(sidebar_w),
             body_h,
         );

@@ -106,11 +106,11 @@ impl KeybindEngine {
         if self.pass_through {
             "PASSTHROUGH (F12 exits)"
         } else if self.prefix_armed {
-            "PREFIX ARMED"
+            "Ctrl+Space -> key (Esc cancel)"
         } else {
             match self.preset {
-                KeymapPreset::Prefix => "PREFIX (Ctrl+Space)",
-                KeymapPreset::DirectChords => "DIRECT CHORDS",
+                KeymapPreset::Prefix => "Menu: Ctrl+Space",
+                KeymapPreset::DirectChords => "Direct Chords",
             }
         }
     }
