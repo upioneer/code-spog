@@ -3148,3 +3148,43 @@ fn integration_first_render_syncs_pane_sizes() {
 
     app.pool.kill_all();
 }
+
+#[test]
+fn integration_cockpit_ctrl_w_opens_workspace_wizard() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().join("spog_ctrlw"));
+    paths.ensure_dirs().unwrap();
+    let cfg = AppConfig {
+        onboarding_complete: true,
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::load_or_init(paths, tx).unwrap();
+    app.screen = AppScreen::Cockpit;
+
+    // Plain W opens the saved-workspaces launcher.
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Char('w'),
+        KeyModifiers::NONE,
+    )));
+    assert!(matches!(
+        app.modal,
+        Some(ActiveModal::WorkspacesLauncher(_))
+    ));
+
+    // Ctrl+W opens the create wizard instead (staying in Launcher
+    // afterwards: there is no Workspaces modal to return to).
+    app.modal = None;
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Char('w'),
+        KeyModifiers::CONTROL,
+    )));
+    match &app.modal {
+        Some(ActiveModal::WorkspaceWizard(wiz)) => assert!(!wiz.return_to_launcher),
+        _ => panic!("Ctrl+W did not open the workspace wizard"),
+    }
+
+    app.pool.kill_all();
+}

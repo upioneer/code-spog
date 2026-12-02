@@ -27,3 +27,7 @@ Minor feature release introducing the `1. Setup > 2. Launcher > 3. Workspace` na
 ### Two Row Workspace Header & Actionable Sidebar
 
 ![Code SPOG v0.3.0 Workspace](./demo_final.png)
+
+## Media Note
+
+Captures in this folder were re-rendered on 2026-12-02 from tag `v0.3.0` with a sanitized shell environment (no operator username/hostname); UI content is otherwise unmodified from the original release.

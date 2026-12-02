@@ -24,3 +24,7 @@ Patch release fixing per project Cockpit configuration isolation, default fallba
 ### Active Split Workspace, Save WS Trigger & Sidebar
 
 ![Code SPOG v0.2.1 Active Workspace](./demo_final.png)
+
+## Media Note
+
+Captures in this folder were re-rendered on 2026-12-02 from tag `v0.2.1` with a sanitized shell environment (no operator username/hostname); UI content is otherwise unmodified from the original release.
