@@ -520,11 +520,11 @@ pub fn render_workspaces_launcher(
             if !workspaces.tabs.is_empty() && !workspaces.is_active_workspace_name(&snap.name)
     );
     let default_hint = if state.saving_cockpit {
-        "Type workspace name (e.g. 'App + Website') | Enter: Save | Esc: Cancel"
+        "Type workspace name (e.g. 'App + Website') | Save (Enter) | Cancel (Esc)"
     } else if can_add {
-        "Enter: Launch | A: Add | C: Create Wizard | N: Save Current Setup | D: Delete Saved | Esc: Close"
+        "Launch (Enter) | Add (A) | Create Wizard (C) | Save Setup (N) | Delete (D) | Close (Esc)"
     } else {
-        "Enter: Launch | C: Create Wizard | N: Save Current Setup | D: Delete Saved | Esc: Close"
+        "Launch (Enter) | Create Wizard (C) | Save Setup (N) | Delete (D) | Close (Esc)"
     };
     let footer = state.status_msg.as_deref().unwrap_or(default_hint);
     frame.render_widget(

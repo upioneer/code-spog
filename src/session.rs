@@ -43,7 +43,7 @@ pub struct PtySession {
     pub extra_args: Vec<String>,
     pub status: SessionStatus,
     pub parser: Arc<Mutex<vt100::Parser>>,
-    master: Box<dyn MasterPty + Send>,
+    master: Option<Box<dyn MasterPty + Send>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     last_output_at: Arc<Mutex<Instant>>,
@@ -82,12 +82,14 @@ impl PtySession {
         if self.last_size == (rows, cols) {
             return Ok(());
         }
-        self.master.resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
+        if let Some(master) = self.master.as_mut() {
+            master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })?;
+        }
         if let Ok(mut parser) = self.parser.lock() {
             parser.screen_mut().set_size(rows, cols);
         }
@@ -102,6 +104,60 @@ impl PtySession {
         if !matches!(self.status, SessionStatus::Exited(_)) {
             self.status = SessionStatus::Exited(None);
         }
+    }
+
+    pub fn is_exited(&self) -> bool {
+        if matches!(self.status, SessionStatus::Exited(_)) {
+            return true;
+        }
+        self.child
+            .lock()
+            .ok()
+            .and_then(|mut c| c.try_wait().ok().flatten())
+            .is_some()
+    }
+
+    /// Best-effort Ctrl-C (SIGINT / console Ctrl-C event).
+    pub fn request_interrupt(&mut self) {
+        let _ = self.write_bytes(b"\x03");
+    }
+
+    /// Closes the pty master (hangup + EOF for the child).
+    pub fn close_master(&mut self) {
+        self.master.take();
+    }
+
+    /// Graceful stop ladder: Ctrl-C twice (TUIs often trap the first),
+    /// then pty hangup, then hard kill. Worst case ~1.1s.
+    pub fn shutdown_graceful(&mut self) {
+        if self.is_exited() {
+            return;
+        }
+        self.request_interrupt();
+        std::thread::sleep(Duration::from_millis(150));
+        if self.is_exited() {
+            return;
+        }
+        self.request_interrupt();
+        if Self::poll_exited(self, Duration::from_millis(350)) {
+            return;
+        }
+        self.close_master();
+        if Self::poll_exited(self, Duration::from_millis(500)) {
+            return;
+        }
+        self.kill();
+    }
+
+    fn poll_exited(&self, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        while Instant::now() < deadline {
+            if self.is_exited() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.is_exited()
     }
 
     pub fn refresh_status(&mut self) {
@@ -176,6 +232,27 @@ impl PtySession {
             if p.screen().scrollback() > 0 {
                 p.screen_mut().set_scrollback(0);
             }
+        }
+    }
+
+    /// Total retained history lines (== maximum meaningful scrollback offset).
+    /// vt100 exposes no length getter, so probe the clamp under one lock.
+    pub fn scrollback_max(&self) -> usize {
+        if let Ok(mut p) = self.parser.lock() {
+            let cur = p.screen().scrollback();
+            p.screen_mut().set_scrollback(usize::MAX);
+            let max = p.screen().scrollback();
+            p.screen_mut().set_scrollback(cur);
+            max
+        } else {
+            0
+        }
+    }
+
+    /// Jump to an absolute history offset (0 = live tail). Clamped by vt100.
+    pub fn set_scrollback(&self, rows: usize) {
+        if let Ok(mut p) = self.parser.lock() {
+            p.screen_mut().set_scrollback(rows);
         }
     }
 
@@ -357,7 +434,7 @@ impl SessionPool {
             extra_args: spec.extra_args,
             status: SessionStatus::Running,
             parser,
-            master: pair.master,
+            master: Some(pair.master),
             writer: writer_arc,
             child: child_arc,
             last_output_at,
@@ -416,13 +493,55 @@ impl SessionPool {
         }
     }
 
+    /// Graceful stop (Ctrl-C, hangup, kill fallback), then remove.
     pub fn kill_session(&mut self, id: &str) {
+        if let Some(s) = self.sessions.get_mut(id) {
+            s.shutdown_graceful();
+        }
         if let Some(mut s) = self.sessions.remove(id) {
             s.kill();
         }
         self.order.retain(|item| item != id);
     }
 
+    /// Parallel graceful shutdown of every session (quit path): same
+    /// ladder as shutdown_graceful, broadcast so N sessions cost ~1.1s.
+    pub fn shutdown_all(&mut self) {
+        for s in self.sessions.values_mut() {
+            if !s.is_exited() {
+                s.request_interrupt();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        for s in self.sessions.values_mut() {
+            if !s.is_exited() {
+                s.request_interrupt();
+            }
+        }
+        Self::poll_all_exited(&self.sessions, Duration::from_millis(350));
+        for s in self.sessions.values_mut() {
+            if !s.is_exited() {
+                s.close_master();
+            }
+        }
+        Self::poll_all_exited(&self.sessions, Duration::from_millis(500));
+        for (_, mut s) in self.sessions.drain() {
+            s.kill();
+        }
+        self.order.clear();
+    }
+
+    fn poll_all_exited(sessions: &std::collections::HashMap<String, PtySession>, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        while Instant::now() < deadline {
+            if sessions.values().all(|s| s.is_exited()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Immediate hard kill of everything (tests / last resort).
     pub fn kill_all(&mut self) {
         for (_, mut s) in self.sessions.drain() {
             s.kill();
@@ -546,6 +665,90 @@ mod tests {
             "Expected PTY vt100 screen to contain SPOG_PTY_OK; got: {:?}",
             last_contents
         );
+        pool.kill_all();
+    }
+
+    fn find_python() -> Option<PathBuf> {
+        ["python3", "python"].into_iter().find_map(|name| {
+            std::process::Command::new(name)
+                .arg("--version")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|_| PathBuf::from(name))
+        })
+    }
+
+    #[test]
+    fn test_graceful_shutdown_delivers_interrupt_before_kill() {
+        let Some(python) = find_python() else {
+            eprintln!("skipping interrupt-delivery test: no python on PATH");
+            return;
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut pool = SessionPool::new(tx);
+        let cwd = std::env::current_dir().unwrap();
+        let marker = cwd.join(format!("target/spog_int_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        // Sleeps until SIGINT, then proves delivery with a marker file.
+        let script = format!(
+            "import signal,sys,time\ndef h(a,b):\n open(r'{}','w').write('int')\n sys.exit(0)\nsignal.signal(signal.SIGINT,h)\ntime.sleep(20)\n",
+            marker.display()
+        );
+        let sess_id = pool.allocate_id("test");
+        let id = pool
+            .spawn_session(SessionSpawnSpec {
+                id: sess_id,
+                title: "test".to_string(),
+                project_dir: cwd,
+                harness_id: "shell".to_string(),
+                preset_name: "Default".to_string(),
+                resolved_cmd: ResolvedCommand {
+                    program: python.clone(),
+                    prefix_args: vec![],
+                    resolved_path: python,
+                },
+                args: vec!["-c".to_string(), script],
+                extra_args: vec![],
+                rows: 24,
+                cols: 80,
+            })
+            .unwrap();
+        // Let the interpreter install its SIGINT handler.
+        std::thread::sleep(Duration::from_millis(800));
+        pool.kill_session(&id);
+        assert!(pool.get(&id).is_none());
+        let got = std::fs::read_to_string(&marker).unwrap_or_default();
+        let _ = std::fs::remove_file(&marker);
+        assert_eq!(
+            got, "int",
+            "child never saw Ctrl-C; graceful ladder fell through to kill"
+        );
+    }
+
+    #[test]
+    fn test_shutdown_all_clears_pool() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut pool = SessionPool::new(tx);
+        let cwd = std::env::current_dir().unwrap();
+        for _ in 0..2 {
+            let sess_id = pool.allocate_id("test");
+            pool.spawn_session(SessionSpawnSpec {
+                id: sess_id,
+                title: "test".to_string(),
+                project_dir: cwd.clone(),
+                harness_id: "shell".to_string(),
+                preset_name: "Default".to_string(),
+                resolved_cmd: SessionPool::default_shell_cmd(),
+                args: vec![],
+                extra_args: vec![],
+                rows: 24,
+                cols: 80,
+            })
+            .unwrap();
+        }
+        pool.shutdown_all();
+        assert!(pool.ordered_sessions().is_empty());
         pool.kill_all();
     }
 }

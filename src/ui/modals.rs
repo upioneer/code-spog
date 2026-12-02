@@ -391,6 +391,10 @@ pub fn render_modal(
                     }
                 ),
                 recents_cap_label,
+                format!(
+                    "Startup Landing: {} (Left/Right to cycle)",
+                    config.landing_screen.label()
+                ),
                 folders_label,
                 "Run Setup Wizard Again".to_string(),
                 update_label,
@@ -407,7 +411,7 @@ pub fn render_modal(
                 )
                 .highlight_symbol("> ");
             let mut ls = ListState::default();
-            ls.select(Some((*selected_row).min(10)));
+            ls.select(Some((*selected_row).min(11)));
             frame.render_stateful_widget(list, inner, &mut ls);
         }
         ActiveModal::ManageFolders {

@@ -66,11 +66,12 @@ pub async fn run() -> Result<()> {
     let mut app = App::load_or_init(paths, pty_tx)?;
     if let Some(dir) = initial_dir {
         let dir_display = dir.display().to_string();
+        app.modal = None;
         app.select_or_add_working_dir(dir);
         app.screen = crate::app::AppScreen::Cockpit;
         if !app.config.onboarding_complete {
             app.cockpit.status_msg = Some(format!(
-                "Opened {} | Click [1. Setup] or [Folders (F)] anytime to add your project roots.",
+                "Opened {} | Click [Setup] or [Folders (F)] anytime to add your project roots.",
                 dir_display
             ));
         }

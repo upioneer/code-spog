@@ -187,55 +187,6 @@ pub fn render_cockpit(
             .fg(theme.base.bg)
             .add_modifier(Modifier::BOLD),
     ));
-    let spacer = "  ";
-    x1 = x1.saturating_add(spacer.len() as u16);
-    row1_spans.push(Span::raw(spacer));
-
-    let setup_rect = push_btn_span(
-        &mut row1_spans,
-        &mut x1,
-        y1,
-        " 1. Setup ",
-        Style::default().fg(theme.base.secondary),
-    );
-    state.setup_nav_rect = Some(setup_rect);
-    x1 = x1.saturating_add(3);
-    row1_spans.push(Span::styled(
-        " > ",
-        Style::default().fg(theme.base.secondary),
-    ));
-
-    let stage2_lbl = " [2. Launcher] ";
-    x1 = x1.saturating_add(stage2_lbl.len() as u16);
-    row1_spans.push(Span::styled(
-        stage2_lbl,
-        Style::default()
-            .bg(theme.base.primary)
-            .fg(theme.base.bg)
-            .add_modifier(Modifier::BOLD),
-    ));
-    x1 = x1.saturating_add(3);
-    row1_spans.push(Span::styled(
-        " > ",
-        Style::default().fg(theme.base.secondary),
-    ));
-
-    let ws_lbl = if state.live_session_count > 0 {
-        format!(" 3. Workspace ({} live) ", state.live_session_count)
-    } else {
-        " 3. Workspace ".to_string()
-    };
-    let ws_style = if state.live_session_count > 0 {
-        Style::default()
-            .fg(theme.mux.status_running)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.base.secondary)
-    };
-    let ws_w = ws_lbl.chars().count() as u16;
-    state.workspace_nav_rect = Some(Rect::new(x1, y1, ws_w, 1));
-    x1 = x1.saturating_add(ws_w);
-    row1_spans.push(Span::styled(ws_lbl, ws_style));
 
     if let Some(ver) = &state.update_available {
         let sep = " | ";
@@ -262,6 +213,7 @@ pub fn render_cockpit(
     }
     if !missing_parents.is_empty() {
         let warn = format!("  |  [!] {} missing", missing_parents.len());
+        x1 = x1.saturating_add(warn.chars().count() as u16);
         row1_spans.push(Span::styled(
             warn,
             Style::default()
@@ -269,7 +221,67 @@ pub fn render_cockpit(
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    let _ = x1;
+
+    // Normalized top-right 3-stage navigation pill
+    let stage1_lbl = " Setup ";
+    let sep_lbl = " • ";
+    let stage2_lbl = " [Launcher] ";
+    let ws_lbl = if state.live_session_count > 0 {
+        format!(" Workspace ({} live) ", state.live_session_count)
+    } else {
+        " Workspace ".to_string()
+    };
+    let nav_w = (stage1_lbl.chars().count()
+        + sep_lbl.chars().count()
+        + stage2_lbl.chars().count()
+        + sep_lbl.chars().count()
+        + ws_lbl.chars().count()) as u16;
+    let right_end = banner_inner.x.saturating_add(banner_inner.width);
+    let nav_x = right_end.saturating_sub(nav_w).max(x1.saturating_add(2));
+    let filler_len = nav_x.saturating_sub(x1) as usize;
+    if filler_len > 0 {
+        row1_spans.push(Span::raw(" ".repeat(filler_len)));
+        x1 = nav_x;
+    }
+
+    let setup_rect = push_btn_span(
+        &mut row1_spans,
+        &mut x1,
+        y1,
+        stage1_lbl,
+        Style::default().fg(theme.base.secondary),
+    );
+    state.setup_nav_rect = Some(setup_rect);
+    x1 = x1.saturating_add(sep_lbl.chars().count() as u16);
+    row1_spans.push(Span::styled(
+        sep_lbl,
+        Style::default().fg(theme.base.secondary),
+    ));
+
+    x1 = x1.saturating_add(stage2_lbl.chars().count() as u16);
+    row1_spans.push(Span::styled(
+        stage2_lbl,
+        Style::default()
+            .bg(theme.base.primary)
+            .fg(theme.base.bg)
+            .add_modifier(Modifier::BOLD),
+    ));
+    x1 = x1.saturating_add(sep_lbl.chars().count() as u16);
+    row1_spans.push(Span::styled(
+        sep_lbl,
+        Style::default().fg(theme.base.secondary),
+    ));
+
+    let ws_style = if state.live_session_count > 0 {
+        Style::default()
+            .fg(theme.mux.status_running)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.base.secondary)
+    };
+    let ws_w = ws_lbl.chars().count() as u16;
+    state.workspace_nav_rect = Some(Rect::new(x1, y1, ws_w, 1));
+    row1_spans.push(Span::styled(ws_lbl, ws_style));
 
     // Row 2: Clickable Launcher Toolbar
     let mut row2_spans = Vec::new();
@@ -571,8 +583,10 @@ pub fn render_cockpit(
     }
 
     frame.render_widget(
-        Paragraph::new("Projects: Up/Down Select | /: Search | S: Pin | B: Browse | D: Rm Recent")
-            .style(Style::default().fg(theme.base.secondary)),
+        Paragraph::new(
+            "Projects: Select (Up/Down) | Search (/) | Pin (S) | Browse (B) | Remove (D)",
+        )
+        .style(Style::default().fg(theme.base.secondary)),
         left_chunks[2],
     );
 
@@ -612,9 +626,9 @@ pub fn render_cockpit(
     }
 
     let right_local_bar = if recipe == LayoutRecipe::Solo {
-        "Config: H: Agent | P: Preset | A: Args | L: Split | Enter: Launch"
+        "Config: Agent (H) | Preset (P) | Args (A) | Split (L) | Launch (Enter)"
     } else {
-        "Config: Tab/Click: Pane | L: Recipe | -/+: Ratio | V: Orient | H: Agent | P/A: Args"
+        "Config: Pane (Tab) | Recipe (L) | Ratio (-/+) | Orient (V) | Agent (H) | Args (P/A)"
     };
     frame.render_widget(
         Paragraph::new(right_local_bar).style(Style::default().fg(theme.base.secondary)),

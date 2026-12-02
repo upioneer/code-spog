@@ -58,10 +58,19 @@ foreach ($prof in $profilesToBuild) {
         }
     }
 
-    if ($prof -eq 'release') {
-        cargo build --release --bins
-    } else {
-        cargo build --bins
+    # Cargo reports progress on stderr, which Windows PowerShell 5.1 turns into a
+    # terminating error while $ErrorActionPreference is 'Stop'. Relax it for the
+    # native call only; exit-code propagation below still enforces failure.
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        if ($prof -eq 'release') {
+            cargo build --release --bins
+        } else {
+            cargo build --bins
+        }
+    } finally {
+        $ErrorActionPreference = $prevEAP
     }
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE

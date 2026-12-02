@@ -3,7 +3,7 @@ use crate::keybind::KeybindEngine;
 use crate::session::{SessionPool, SessionStatus};
 use crate::theme::ResolvedTheme;
 use crate::ui::BRAILLE_SPINNER;
-use crate::widgets::pty_view::PtyView;
+use crate::widgets::pty_view::{draw_pane_scrollbar, PtyView};
 use crate::workspace::WorkspaceManager;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -34,6 +34,7 @@ pub struct WorkspaceUiState {
     pub new_tab_button_rect: Option<Rect>,
     pub split_button_rect: Option<Rect>,
     pub save_ws_button_rect: Option<Rect>,
+    pub setup_button_rect: Option<Rect>,
     pub cockpit_button_rect: Option<Rect>,
     pub help_button_rect: Option<Rect>,
     pub update_button_rect: Option<Rect>,
@@ -45,6 +46,7 @@ pub struct WorkspaceUiState {
     pub sidebar_ws_save_btn_rect: Option<Rect>,
     pub sidebar_ws_swap_btn_rect: Option<Rect>,
     pub sidebar_ws_add_btn_rect: Option<Rect>,
+    pub scrollbar_drag: Option<String>,
 }
 
 pub struct WorkspaceRenderCtx<'a> {
@@ -168,6 +170,15 @@ pub fn render_workspace(
                     };
                     frame.render_widget(view, inner);
                 }
+                draw_pane_scrollbar(
+                    frame.buffer_mut(),
+                    inner,
+                    session.scrollback_offset(),
+                    session.scrollback_max(),
+                    Style::default()
+                        .fg(theme.base.accent)
+                        .add_modifier(Modifier::BOLD),
+                );
             }
             ui.pane_rects.push((session_id, inner));
         }
@@ -182,9 +193,9 @@ pub fn render_workspace(
     if show_bottom_bar && root.len() > 3 {
         let mode = keybinds.mode_label();
         let default_hint = if ui.sidebar_focused {
-            "Sidebar: Tab Section | Up/Down Select | Enter Swap/Focus | A Add | S Save | D Delete | Esc Pane"
+            "Sidebar: Section (Tab) | Select (Up/Down) | Swap/Focus (Enter) | Add (A) | Save (S) | Delete (D) | Back (Esc)"
         } else {
-            "Ctrl+Space then: | SplitV | _ SplitH | [/] Resize | c Tab | x Close | w Save | s Side | p Palette | k Launcher | ? Guide | q Quit"
+            "Ctrl+Space then: SplitV (|) | SplitH (_) | Resize ([/]) | Tab (C) | Close (X) | Save (W) | Sidebar (S) | Palette (P) | Launcher (K) | Quit (Q)"
         };
         let hint = ui.toast.as_deref().unwrap_or(default_hint);
         let bar = Line::from(vec![
@@ -211,15 +222,18 @@ fn render_controls_bar(
 ) {
     ui.split_button_rect = None;
     ui.help_button_rect = None;
+    ui.setup_button_rect = None;
+    ui.cockpit_button_rect = None;
+    ui.update_button_rect = None;
 
     let mut spans = Vec::new();
     let mut cursor_x = area.x;
 
-    // Sidebar toggle button
+    // Unified Label (Key) left controls
     let sb_label = if ui.sidebar_open {
-        " [=Sidebar] "
+        " [=Sidebar (S)] "
     } else {
-        " [Sidebar] "
+        " [Sidebar (S)] "
     };
     let sb_len = sb_label.len() as u16;
     ui.sidebar_button_rect = Some(Rect::new(cursor_x, area.y, sb_len, 1));
@@ -231,7 +245,7 @@ fn render_controls_bar(
             .add_modifier(Modifier::BOLD),
     ));
 
-    let split_label = " [Split] ";
+    let split_label = " [Split (|)] ";
     let split_w = split_label.len() as u16;
     ui.split_button_rect = Some(Rect::new(cursor_x, area.y, split_w, 1));
     cursor_x = cursor_x.saturating_add(split_w);
@@ -242,7 +256,7 @@ fn render_controls_bar(
             .add_modifier(Modifier::BOLD),
     ));
 
-    let save_label = " [Save WS] ";
+    let save_label = " [Save WS (W)] ";
     let save_w = save_label.len() as u16;
     ui.save_ws_button_rect = Some(Rect::new(cursor_x, area.y, save_w, 1));
     cursor_x = cursor_x.saturating_add(save_w);
@@ -253,35 +267,7 @@ fn render_controls_bar(
             .add_modifier(Modifier::BOLD),
     ));
 
-    let launcher_label = " [Launcher] ";
-    let launcher_w = launcher_label.len() as u16;
-    ui.cockpit_button_rect = Some(Rect::new(cursor_x, area.y, launcher_w, 1));
-    cursor_x = cursor_x.saturating_add(launcher_w);
-    spans.push(Span::styled(
-        launcher_label,
-        Style::default()
-            .fg(theme.base.secondary)
-            .add_modifier(Modifier::BOLD),
-    ));
-
-    if area.width >= 95 {
-        let ws_stage = "> [Workspace] ";
-        let ws_w = ws_stage.len() as u16;
-        cursor_x = cursor_x.saturating_add(ws_w);
-        spans.push(Span::styled(
-            "> ",
-            Style::default().fg(theme.base.secondary),
-        ));
-        spans.push(Span::styled(
-            "[Workspace]",
-            Style::default()
-                .fg(theme.base.primary)
-                .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::raw(" "));
-    }
-
-    let help_label = " [?] ";
+    let help_label = " [Guide (?)] ";
     let help_w = help_label.len() as u16;
     ui.help_button_rect = Some(Rect::new(cursor_x, area.y, help_w, 1));
     cursor_x = cursor_x.saturating_add(help_w);
@@ -293,17 +279,99 @@ fn render_controls_bar(
     ));
 
     if let Some(ver) = update_available {
-        let upd_label = format!(" [Update v{}] ", ver);
+        let upd_label = format!(" [Update v{} (U)] ", ver);
         let upd_w = upd_label.len() as u16;
         ui.update_button_rect = Some(Rect::new(cursor_x, area.y, upd_w, 1));
+        cursor_x = cursor_x.saturating_add(upd_w);
         spans.push(Span::styled(
             upd_label,
             Style::default()
                 .fg(theme.mux.status_running)
                 .add_modifier(Modifier::BOLD),
         ));
+    }
+
+    // Normalized top-right 3-stage navigation pill
+    let stage1 = " Setup ";
+    let sep = " • ";
+    let stage2 = " Launcher ";
+    let stage3 = " [Workspace] ";
+    let full_w = (stage1.chars().count()
+        + sep.chars().count()
+        + stage2.chars().count()
+        + sep.chars().count()
+        + stage3.chars().count()) as u16;
+    let compact_w = (stage2.chars().count() + sep.chars().count() + stage3.chars().count()) as u16;
+    let right_end = area.x.saturating_add(area.width);
+
+    if cursor_x.saturating_add(2 + full_w) <= right_end {
+        let nav_x = right_end.saturating_sub(full_w);
+        let filler = nav_x.saturating_sub(cursor_x) as usize;
+        if filler > 0 {
+            spans.push(Span::raw(" ".repeat(filler)));
+            cursor_x = nav_x;
+        }
+        let s1_w = stage1.chars().count() as u16;
+        ui.setup_button_rect = Some(Rect::new(cursor_x, area.y, s1_w, 1));
+        cursor_x = cursor_x.saturating_add(s1_w);
+        spans.push(Span::styled(
+            stage1,
+            Style::default().fg(theme.base.secondary),
+        ));
+
+        cursor_x = cursor_x.saturating_add(sep.chars().count() as u16);
+        spans.push(Span::styled(sep, Style::default().fg(theme.base.secondary)));
+
+        let s2_w = stage2.chars().count() as u16;
+        ui.cockpit_button_rect = Some(Rect::new(cursor_x, area.y, s2_w, 1));
+        spans.push(Span::styled(
+            stage2,
+            Style::default()
+                .fg(theme.base.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+
+        spans.push(Span::styled(sep, Style::default().fg(theme.base.secondary)));
+        spans.push(Span::styled(
+            stage3,
+            Style::default()
+                .bg(theme.base.primary)
+                .fg(theme.base.bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if cursor_x.saturating_add(1 + compact_w) <= right_end {
+        let nav_x = right_end.saturating_sub(compact_w);
+        let filler = nav_x.saturating_sub(cursor_x) as usize;
+        if filler > 0 {
+            spans.push(Span::raw(" ".repeat(filler)));
+            cursor_x = nav_x;
+        }
+        let s2_w = stage2.chars().count() as u16;
+        ui.cockpit_button_rect = Some(Rect::new(cursor_x, area.y, s2_w, 1));
+        spans.push(Span::styled(
+            stage2,
+            Style::default()
+                .fg(theme.base.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(sep, Style::default().fg(theme.base.secondary)));
+        spans.push(Span::styled(
+            stage3,
+            Style::default()
+                .bg(theme.base.primary)
+                .fg(theme.base.bg)
+                .add_modifier(Modifier::BOLD),
+        ));
     } else {
-        ui.update_button_rect = None;
+        let launcher_label = " [Launcher (K)] ";
+        let launcher_w = launcher_label.len() as u16;
+        ui.cockpit_button_rect = Some(Rect::new(cursor_x, area.y, launcher_w, 1));
+        spans.push(Span::styled(
+            launcher_label,
+            Style::default()
+                .fg(theme.base.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -493,11 +561,7 @@ fn render_sidebar(
             .get(selected_ws_idx - 1)
             .is_some_and(|(_, _, snap)| !workspaces.is_active_workspace_name(&snap.name));
     let can_swap = selected_ws_idx == 0 || can_add;
-    let ws_title = if can_add {
-        " Workspaces (S:Save A:Add) "
-    } else {
-        " Workspaces (S:Save) "
-    };
+    let ws_title = " Workspaces ";
     let ws_border = if ui.sidebar_focused && ui.sidebar_section == SidebarFocus::Workspaces {
         theme.mux.pane_border_active
     } else {
@@ -547,7 +611,7 @@ fn render_sidebar(
         let mut bx = ws_parts[1].x;
         let by = ws_parts[1].y;
         let mut btn_spans = Vec::new();
-        let save_lbl = "[Save]";
+        let save_lbl = "[Save (S)]";
         let save_w = save_lbl.len() as u16;
         ui.sidebar_ws_save_btn_rect = Some(Rect::new(bx, by, save_w, 1));
         bx = bx.saturating_add(save_w);
@@ -561,7 +625,7 @@ fn render_sidebar(
         if can_swap {
             btn_spans.push(Span::raw(" "));
             bx = bx.saturating_add(1);
-            let swap_lbl = "[Swap]";
+            let swap_lbl = if can_add { "[Swap]" } else { "[Swap (Enter)]" };
             let swap_w = swap_lbl.len() as u16;
             ui.sidebar_ws_swap_btn_rect = Some(Rect::new(bx, by, swap_w, 1));
             bx = bx.saturating_add(swap_w);
@@ -576,7 +640,7 @@ fn render_sidebar(
         if can_add {
             btn_spans.push(Span::raw(" "));
             bx = bx.saturating_add(1);
-            let add_lbl = "[Add]";
+            let add_lbl = "[Add (A)]";
             let add_w = add_lbl.len() as u16;
             ui.sidebar_ws_add_btn_rect = Some(Rect::new(bx, by, add_w, 1));
             let _ = bx;

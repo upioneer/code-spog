@@ -2,7 +2,7 @@ use code_spog::app::{App, AppScreen};
 use code_spog::clipboard::{
     encode_rgba_to_png_file, ensure_git_info_exclude, run_clipboard_cleanup, CleanupTrigger,
 };
-use code_spog::config::{AppConfig, AppPaths, CleanupPolicy, KeymapPreset};
+use code_spog::config::{AppConfig, AppPaths, CleanupPolicy, KeymapPreset, LandingScreen};
 use code_spog::discovery::{
     discover_projects, filter_projects, missing_parent_folders, ProjectGroup,
 };
@@ -23,10 +23,12 @@ use code_spog::ui::workspace_view::SidebarFocus;
 use code_spog::ui::workspace_wizard::WorkspaceWizardStep;
 use code_spog::updater::{UpdateEvent, UpdateReport};
 use code_spog::workspace::{
-    LayoutNode, LayoutRecipe, SnapshotNode, SplitDirection, Tab, TabSnapshot, WorkspaceManager,
-    WorkspaceSnapshot,
+    LayoutNode, LayoutRecipe, SessionSpecSnapshot, SnapshotNode, SplitDirection, Tab, TabSnapshot,
+    WorkspaceManager, WorkspaceSnapshot,
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
@@ -425,7 +427,7 @@ fn integration_ota_update_banner_modal_and_palette() {
     app.screen = AppScreen::Workspace;
     terminal.draw(|f| app.render(f)).unwrap();
     let ws_text = buffer_text(&terminal, 120, 32);
-    assert!(ws_text.contains("[Update v9.9.9]"));
+    assert!(ws_text.contains("[Update v9.9.9 (U)]"));
 
     // Pressing U in Cockpit kicks off the SelfUpdate Downloading modal
     app.screen = AppScreen::Cockpit;
@@ -566,7 +568,7 @@ fn integration_low_friction_wd_management() {
     let cockpit_text = buffer_text(&terminal, 120, 32);
     assert!(cockpit_text.contains("[+ New Project]"));
     assert!(cockpit_text.contains("[Folders (F)]"));
-    assert!(cockpit_text.contains("B: Browse"));
+    assert!(cockpit_text.contains("Browse (B)"));
 
     // select_or_add_working_dir adds & focuses target directory in Cockpit; [S] toggles pin, [D] removes
     app.select_or_add_working_dir(proj_one.clone());
@@ -613,15 +615,18 @@ fn integration_onboarding_path_detection_step() {
 
     let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
 
-    // 1. Step 1 (Folders) shows padded logo + 3-stage breadcrumb + Folders instructions
+    // 1. Step 1 (Folders) shows top-right 3-stage bar, padded logo, and Folders instructions
     terminal.draw(|f| app.render(f)).unwrap();
     let step1_text = buffer_text(&terminal, 110, 32);
     let rows: Vec<&str> = step1_text.lines().collect();
-    assert!(rows[0].trim().is_empty());
-    assert!(rows[1].contains('█'));
-    assert!(step1_text.contains("1. Setup"));
-    assert!(step1_text.contains("2. Launcher"));
-    assert!(step1_text.contains("3. Workspace"));
+    assert!(rows[0].contains("[Setup]"));
+    assert!(rows[1].trim().is_empty());
+    assert!(rows[2].contains('█'));
+    assert!(step1_text.contains("[Setup]"));
+    assert!(step1_text.contains("Launcher"));
+    assert!(step1_text.contains("Workspace"));
+    assert!(step1_text.contains("•"));
+    assert!(!step1_text.contains("1. Setup"));
     assert!(step1_text.contains("Step 1 of 3: Project Folders"));
 
     // Advance Folders -> DefaultHarness -> Ready
@@ -1716,9 +1721,9 @@ fn integration_cockpit_pane_highlight_alignment_and_workspace_save_ui() {
     terminal.draw(|f| app.render(f)).unwrap();
 
     let ws_text = buffer_text(&terminal, 120, 36);
-    assert!(ws_text.contains("[Save WS]"));
-    assert!(ws_text.contains("w Save"));
-    assert!(ws_text.contains("Workspaces (S:Save)"));
+    assert!(ws_text.contains("[Save WS (W)]"));
+    assert!(ws_text.contains("Save (W)"));
+    assert!(ws_text.contains("[Save (S)]"));
     assert!(!ws_text.contains("M:Merge"));
     let save_rect = app.workspace_ui.save_ws_button_rect.unwrap();
 
@@ -2047,16 +2052,19 @@ fn integration_ux_stage_navigation_clickable_launcher_and_workspace_controls() {
     let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
     terminal.draw(|f| app.render(f)).unwrap();
     let launcher_text = buffer_text(&terminal, 120, 36);
-    assert!(launcher_text.contains("1. Setup"));
-    assert!(launcher_text.contains("2. Launcher"));
-    assert!(launcher_text.contains("3. Workspace"));
-    assert!(launcher_text.contains("Projects: Up/Down Select"));
-    assert!(launcher_text.contains("Config: H: Agent"));
+    assert!(launcher_text.contains("Setup"));
+    assert!(launcher_text.contains("[Launcher]"));
+    assert!(launcher_text.contains("Workspace"));
+    assert!(launcher_text.contains("•"));
+    assert!(!launcher_text.contains("2. Launcher"));
+    assert!(launcher_text.contains("Projects: Select (Up/Down)"));
+    assert!(launcher_text.contains("Config: Agent (H)"));
     assert!(launcher_text.contains("[Folders (F)]"));
     assert!(launcher_text.contains("[Quit (Q)]"));
 
-    // 3. Stage breadcrumb navigation: Launcher -> Setup -> Launcher
+    // 3. Stage breadcrumb navigation lives in top-right across Launcher <-> Setup
     let setup_rect = app.cockpit.setup_nav_rect.unwrap();
+    assert!(setup_rect.x > 60);
     app.handle_app_event(AppEvent::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: setup_rect.x + 1,
@@ -2068,6 +2076,7 @@ fn integration_ux_stage_navigation_clickable_launcher_and_workspace_controls() {
 
     terminal.draw(|f| app.render(f)).unwrap();
     let back_to_launcher = app.onboarding.launcher_nav_rect.unwrap();
+    assert!(back_to_launcher.x > 60);
     app.handle_app_event(AppEvent::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: back_to_launcher.x + 1,
@@ -2119,17 +2128,22 @@ fn integration_ux_stage_navigation_clickable_launcher_and_workspace_controls() {
         .as_deref()
         .is_some_and(|t| t.contains("Tip: Click top bar buttons")));
 
-    // 5. Workspace renders Menu label + clickable controls on row 0 and tabs on row 1
+    // 5. Workspace renders unified Label (Key) controls + top-right 3-stage pill on row 0 and tabs on row 1
     terminal.draw(|f| app.render(f)).unwrap();
     let ws_text = buffer_text(&terminal, 120, 36);
     assert!(ws_text.contains("Menu: Ctrl+Space"));
-    assert!(ws_text.contains("[Split]"));
-    assert!(ws_text.contains("[Launcher]"));
+    assert!(ws_text.contains("[Split (|)]"));
+    assert!(ws_text.contains("[Guide (?)]"));
+    assert!(ws_text.contains("Sidebar (S)"));
+    assert!(ws_text.contains("Launcher"));
     assert!(ws_text.contains("[Workspace]"));
-    assert!(ws_text.contains("[?]"));
+    assert!(ws_text.contains("•"));
+    assert!(!ws_text.contains("3. Workspace"));
     assert!(ws_text.contains("Tabs:"));
     assert_eq!(app.workspace_ui.sidebar_button_rect.unwrap().y, 0);
     assert_eq!(app.workspace_ui.cockpit_button_rect.unwrap().y, 0);
+    assert!(app.workspace_ui.setup_button_rect.unwrap().x > 60);
+    assert!(app.workspace_ui.cockpit_button_rect.unwrap().x > 60);
     assert_eq!(app.workspace_ui.tab_rects[0].1.y, 1);
     assert_eq!(app.workspace_ui.new_tab_button_rect.unwrap().y, 1);
 
@@ -2150,7 +2164,7 @@ fn integration_ux_stage_navigation_clickable_launcher_and_workspace_controls() {
     )));
     assert!(app.modal.is_none());
 
-    // 6. Click [Launcher] -> shows 3. Workspace (1 live) -> click back to Workspace
+    // 6. Click [Launcher] -> shows Workspace (1 live) -> click back to Workspace
     let cockpit_rect = app.workspace_ui.cockpit_button_rect.unwrap();
     app.handle_app_event(AppEvent::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -2162,7 +2176,7 @@ fn integration_ux_stage_navigation_clickable_launcher_and_workspace_controls() {
 
     terminal.draw(|f| app.render(f)).unwrap();
     let live_launcher_text = buffer_text(&terminal, 120, 36);
-    assert!(live_launcher_text.contains("3. Workspace (1 live)"));
+    assert!(live_launcher_text.contains("Workspace (1 live)"));
 
     let ws_nav_rect = app.cockpit.workspace_nav_rect.unwrap();
     app.handle_app_event(AppEvent::Mouse(MouseEvent {
@@ -2201,8 +2215,8 @@ fn integration_ux_stage_navigation_clickable_launcher_and_workspace_controls() {
     terminal.draw(|f| app.render(f)).unwrap();
     let self_selected_text = buffer_text(&terminal, 120, 36);
     assert!(self_selected_text.contains("[active]"));
-    assert!(self_selected_text.contains("Workspaces (S:Save)"));
-    assert!(!self_selected_text.contains("A:Add"));
+    assert!(self_selected_text.contains("[Save (S)]"));
+    assert!(!self_selected_text.contains("[Add (A)]"));
 
     // Pressing 'a' on the currently active workspace is blocked
     app.handle_app_event(AppEvent::Key(KeyEvent::new(
@@ -2216,11 +2230,11 @@ fn integration_ux_stage_navigation_clickable_launcher_and_workspace_controls() {
         .as_deref()
         .is_some_and(|t| t.contains("already active")));
 
-    // Highlighting a different saved workspace reveals A:Add and appends its tabs
+    // Highlighting a different saved workspace reveals [Add (A)] and appends its tabs
     app.workspace_ui.selected_workspace_idx = ws2_idx;
     terminal.draw(|f| app.render(f)).unwrap();
     let other_selected_text = buffer_text(&terminal, 120, 36);
-    assert!(other_selected_text.contains("Workspaces (S:Save A:Add)"));
+    assert!(other_selected_text.contains("[Add (A)]"));
 
     app.handle_app_event(AppEvent::Key(KeyEvent::new(
         KeyCode::Char('a'),
@@ -2305,6 +2319,832 @@ fn integration_ux_stage_navigation_clickable_launcher_and_workspace_controls() {
         app.workspaces.active_workspace_name.as_deref(),
         Some("ws-one")
     );
+
+    app.pool.kill_all();
+}
+
+#[test]
+fn integration_configurable_startup_landing_screen_and_top_right_nav() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().join("spog_landing"));
+    paths.ensure_dirs().unwrap();
+    let project_dir = dir.path().join("sample_proj");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    // 1. Settings row 6 cycles Startup Landing and persists into config.toml
+    let mut cfg = AppConfig {
+        onboarding_complete: true,
+        pinned_paths: vec![project_dir.clone()],
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::load_or_init(paths.clone(), tx).unwrap();
+    assert_eq!(app.screen, AppScreen::Cockpit);
+    assert_eq!(app.config.landing_screen, LandingScreen::Launcher);
+
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Char('o'),
+        KeyModifiers::NONE,
+    )));
+    app.modal = Some(ActiveModal::Settings { selected_row: 6 });
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let settings_text = buffer_text(&terminal, 120, 36);
+    assert!(settings_text.contains("Startup Landing: Launcher"));
+
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Right,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.config.landing_screen, LandingScreen::Workspace);
+    assert_eq!(
+        AppConfig::load(&paths).unwrap().landing_screen,
+        LandingScreen::Workspace
+    );
+
+    // 2. Setup, Settings, and Workspaces landing presets open exact targets on startup
+    cfg.landing_screen = LandingScreen::Setup;
+    cfg.save(&paths).unwrap();
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let app_setup = App::load_or_init(paths.clone(), tx2).unwrap();
+    assert_eq!(app_setup.screen, AppScreen::Onboarding);
+
+    cfg.landing_screen = LandingScreen::Settings;
+    cfg.save(&paths).unwrap();
+    let (tx3, _rx3) = mpsc::unbounded_channel();
+    let app_settings = App::load_or_init(paths.clone(), tx3).unwrap();
+    assert_eq!(app_settings.screen, AppScreen::Cockpit);
+    assert!(matches!(
+        app_settings.modal,
+        Some(ActiveModal::Settings { .. })
+    ));
+
+    cfg.landing_screen = LandingScreen::Workspaces;
+    cfg.save(&paths).unwrap();
+    let (tx4, _rx4) = mpsc::unbounded_channel();
+    let app_ws_modal = App::load_or_init(paths.clone(), tx4).unwrap();
+    assert_eq!(app_ws_modal.screen, AppScreen::Cockpit);
+    assert!(matches!(
+        app_ws_modal.modal,
+        Some(ActiveModal::WorkspacesLauncher(_))
+    ));
+
+    // 3. LandingScreen::Workspace resumes directly into Workspace + Workspace <-> Setup top-right nav
+    let shell_cmd = if cfg!(windows) { "cmd" } else { "bash" };
+    let last_snap = WorkspaceSnapshot {
+        name: "last-session".to_string(),
+        active_tab_idx: 0,
+        tabs: vec![TabSnapshot {
+            title: "sample_proj".to_string(),
+            root: SnapshotNode::Leaf { session_idx: 0 },
+            focused_session_idx: 0,
+        }],
+        parked_session_indices: vec![],
+        sessions: vec![SessionSpecSnapshot {
+            title: "sample_proj".to_string(),
+            project_dir: project_dir.clone(),
+            harness_id: shell_cmd.to_string(),
+            preset_name: "Default".to_string(),
+            extra_args: vec![],
+        }],
+    };
+    let snap_toml = toml::to_string_pretty(&last_snap).unwrap();
+    fs::write(&paths.last_session_file, snap_toml).unwrap();
+
+    cfg.landing_screen = LandingScreen::Workspace;
+    cfg.save(&paths).unwrap();
+    let (tx5, _rx5) = mpsc::unbounded_channel();
+    let mut app_ws = App::load_or_init(paths, tx5).unwrap();
+    if app_ws
+        .installed_harnesses
+        .iter()
+        .any(|h| h.def.id == shell_cmd)
+    {
+        assert_eq!(app_ws.screen, AppScreen::Workspace);
+        assert_eq!(app_ws.workspaces.tabs.len(), 1);
+
+        // Top-right Setup -> Setup shows Workspace (1 live) -> click back to Workspace
+        terminal.draw(|f| app_ws.render(f)).unwrap();
+        let ws_setup_rect = app_ws.workspace_ui.setup_button_rect.unwrap();
+        assert!(ws_setup_rect.x > 60);
+        app_ws.handle_app_event(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ws_setup_rect.x + 1,
+            row: ws_setup_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app_ws.screen, AppScreen::Onboarding);
+
+        terminal.draw(|f| app_ws.render(f)).unwrap();
+        let setup_text = buffer_text(&terminal, 120, 36);
+        assert!(setup_text.contains("Workspace (1 live)"));
+        let setup_ws_rect = app_ws.onboarding.workspace_nav_rect.unwrap();
+        assert!(setup_ws_rect.x > 60);
+        app_ws.handle_app_event(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: setup_ws_rect.x + 1,
+            row: setup_ws_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app_ws.screen, AppScreen::Workspace);
+        app_ws.pool.kill_all();
+    }
+}
+
+#[test]
+fn integration_workspace_prefix_hint_uses_unified_labels() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().join("spog_prefix"));
+    let cfg = AppConfig {
+        onboarding_complete: true,
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::load_or_init(paths, tx).unwrap();
+    app.screen = AppScreen::Workspace;
+
+    // Ctrl+Space arms the prefix and shows the engaged key hint.
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Char(' '),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(app.keybinds.prefix_armed);
+    let toast = app.workspace_ui.toast.clone().unwrap_or_default();
+    assert!(toast.contains("Save WS (W)"), "toast was: {toast}");
+    assert!(toast.contains("Sidebar (S)"), "toast was: {toast}");
+
+    // Wide terminal so the full hint row renders without clipping.
+    let mut terminal = Terminal::new(TestBackend::new(170, 30)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let ws_text = buffer_text(&terminal, 170, 30);
+
+    // Unified `Label (Key)` format, matching the top bar and default hint bar.
+    assert!(ws_text.contains("Save WS (W)"));
+    assert!(ws_text.contains("Sidebar (S)"));
+    assert!(ws_text.contains("SplitV (|)"));
+    assert!(ws_text.contains("Palette (P)"));
+    assert!(ws_text.contains("Launcher (K)"));
+    assert!(!ws_text.contains("SaveWS"));
+    assert!(!ws_text.contains("PREFIX:"));
+}
+
+#[test]
+fn integration_pane_scrollbar_indicator_and_drag() {
+    let dir = tempdir().unwrap();
+    let app_dir = dir.path().join("sb_proj");
+    fs::create_dir_all(&app_dir).unwrap();
+    let paths = AppPaths::from_root(dir.path().join("spog_sb"));
+    paths.ensure_dirs().unwrap();
+    let cfg = AppConfig {
+        onboarding_complete: true,
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::load_or_init(paths, tx).unwrap();
+    let shell_cmd = SessionPool::default_shell_cmd();
+
+    app.pool
+        .spawn_session(SessionSpawnSpec {
+            id: "sb-1".to_string(),
+            title: "sb-1".to_string(),
+            project_dir: app_dir,
+            harness_id: "shell".to_string(),
+            preset_name: "Default".to_string(),
+            resolved_cmd: shell_cmd,
+            args: vec![],
+            extra_args: vec![],
+            rows: 6,
+            cols: 118,
+        })
+        .unwrap();
+
+    app.workspaces.tabs.push(Tab {
+        id: "tab-1".to_string(),
+        title: "scrollbar".to_string(),
+        root: LayoutNode::Leaf {
+            session_id: "sb-1".to_string(),
+        },
+        focused_session_id: "sb-1".to_string(),
+    });
+    app.workspaces.active_tab_idx = 0;
+    app.screen = AppScreen::Workspace;
+    app.workspace_ui.sidebar_open = false;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.workspace_ui.pane_rects.len(), 1);
+    let inner = app.workspace_ui.pane_rects[0].1;
+    let sb_x = inner.x + inner.width;
+
+    // Feed 60 lines into a ~25-row viewport so history exceeds the screen.
+    {
+        let sess = app.pool.get("sb-1").unwrap();
+        let mut p = sess.parser.lock().unwrap();
+        p.screen_mut().set_size(inner.height, inner.width);
+        for i in 1..=60 {
+            p.process(format!("sline-{:02}\r\n", i).as_bytes());
+        }
+    }
+    let max = app.pool.get("sb-1").unwrap().scrollback_max();
+    assert!(max > 0);
+
+    // Live tail parks the thumb at the bottom of the right-border track.
+    terminal.draw(|f| app.render(f)).unwrap();
+    let buf = terminal.backend().buffer();
+    assert_eq!(buf.get(sb_x, inner.y + inner.height - 1).symbol(), "█");
+    assert_ne!(buf.get(sb_x, inner.y).symbol(), "█");
+
+    // Clicking the top of the track jumps to the oldest history.
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sb_x,
+        row: inner.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let sess = app.pool.get("sb-1").unwrap();
+    assert_eq!(sess.scrollback_offset(), sess.scrollback_max());
+    assert_eq!(app.workspace_ui.scrollbar_drag.as_deref(), Some("sb-1"));
+    assert_eq!(
+        app.workspaces.tabs[app.workspaces.active_tab_idx].focused_session_id,
+        "sb-1"
+    );
+
+    terminal.draw(|f| app.render(f)).unwrap();
+    let buf = terminal.backend().buffer();
+    assert_eq!(buf.get(sb_x, inner.y).symbol(), "█");
+    let top_text = buffer_text(&terminal, 120, 30);
+    assert!(top_text.contains("[SCROLL +"));
+
+    // Dragging to the bottom scrubs back to the live tail; release ends it.
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: sb_x,
+        row: inner.y + inner.height - 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.pool.get("sb-1").unwrap().scrollback_offset(), 0);
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: sb_x,
+        row: inner.y + inner.height - 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(app.workspace_ui.scrollbar_drag.is_none());
+
+    app.pool.kill_all();
+}
+
+#[test]
+fn integration_workspace_swap_keeps_sessions_alive() {
+    let dir = tempdir().unwrap();
+    let app_dir = dir.path().join("swap_proj");
+    fs::create_dir_all(&app_dir).unwrap();
+    let paths = AppPaths::from_root(dir.path().join("spog_swap"));
+    paths.ensure_dirs().unwrap();
+    let cfg = AppConfig {
+        onboarding_complete: true,
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::load_or_init(paths, tx).unwrap();
+    let shell_cmd = SessionPool::default_shell_cmd();
+
+    // View A: one shell tab, saved as ws-a, with a marker in its parser.
+    app.pool
+        .spawn_session(SessionSpawnSpec {
+            id: "s-a".to_string(),
+            title: "s-a".to_string(),
+            project_dir: app_dir.clone(),
+            harness_id: "shell".to_string(),
+            preset_name: "Default".to_string(),
+            resolved_cmd: shell_cmd.clone(),
+            args: vec![],
+            extra_args: vec![],
+            rows: 6,
+            cols: 118,
+        })
+        .unwrap();
+    app.workspaces.tabs.push(Tab {
+        id: "tab-a".to_string(),
+        title: "A".to_string(),
+        root: LayoutNode::Leaf {
+            session_id: "s-a".to_string(),
+        },
+        focused_session_id: "s-a".to_string(),
+    });
+    app.workspaces.active_tab_idx = 0;
+    app.workspaces
+        .save_named_workspace(&app.paths, "ws-a", &app.pool)
+        .unwrap();
+    {
+        let sess = app.pool.get("s-a").unwrap();
+        let mut p = sess.parser.lock().unwrap();
+        p.process(b"MARKER-A\r\n");
+    }
+
+    // View B: built the same way and saved as ws-b.
+    app.pool
+        .spawn_session(SessionSpawnSpec {
+            id: "s-b".to_string(),
+            title: "s-b".to_string(),
+            project_dir: app_dir,
+            harness_id: "shell".to_string(),
+            preset_name: "Default".to_string(),
+            resolved_cmd: shell_cmd,
+            args: vec![],
+            extra_args: vec![],
+            rows: 6,
+            cols: 118,
+        })
+        .unwrap();
+    app.workspaces.tabs.clear();
+    app.workspaces.tabs.push(Tab {
+        id: "tab-b".to_string(),
+        title: "B".to_string(),
+        root: LayoutNode::Leaf {
+            session_id: "s-b".to_string(),
+        },
+        focused_session_id: "s-b".to_string(),
+    });
+    app.workspaces.active_tab_idx = 0;
+    app.workspaces
+        .save_named_workspace(&app.paths, "ws-b", &app.pool)
+        .unwrap();
+    // ws-b is saved but not running: only ws-a is live.
+    app.pool.kill_session("s-b");
+
+    // Back to viewing ws-a with its live session.
+    app.workspaces.tabs.clear();
+    app.workspaces.tabs.push(Tab {
+        id: "tab-a".to_string(),
+        title: "A".to_string(),
+        root: LayoutNode::Leaf {
+            session_id: "s-a".to_string(),
+        },
+        focused_session_id: "s-a".to_string(),
+    });
+    app.workspaces.active_tab_idx = 0;
+    app.workspaces.active_workspace_name = Some("ws-a".to_string());
+    app.screen = AppScreen::Workspace;
+    app.workspace_ui.sidebar_open = true;
+
+    let ws_list = WorkspaceManager::list_named_workspaces(&app.paths);
+    let ws_idx = |name: &str| ws_list.iter().position(|(_, _, s)| s.name == name).unwrap() + 1;
+    let ws_b_idx = ws_idx("ws-b");
+    let ws_a_idx = ws_idx("ws-a");
+
+    let click_row = |app: &mut App, idx: usize| {
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let row = app
+            .workspace_ui
+            .sidebar_workspace_row_rects
+            .iter()
+            .find(|(i, _)| *i == idx)
+            .map(|(_, r)| *r)
+            .unwrap();
+        for _ in 0..2 {
+            app.handle_app_event(AppEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: row.x + 1,
+                row: row.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+    };
+
+    // Swap to ws-b: s-a must survive with its parser state intact.
+    click_row(&mut app, ws_b_idx);
+    assert_eq!(
+        app.workspaces.active_workspace_name.as_deref(),
+        Some("ws-b")
+    );
+    let sess_a = app.pool.get("s-a").expect("s-a killed by swap away");
+    assert!(
+        sess_a
+            .parser
+            .lock()
+            .unwrap()
+            .screen()
+            .contents()
+            .contains("MARKER-A"),
+        "s-a parser was respawned by swap away"
+    );
+
+    // Swap back: the SAME live session returns, with no phantom spawns.
+    click_row(&mut app, ws_a_idx);
+    assert_eq!(
+        app.workspaces.active_workspace_name.as_deref(),
+        Some("ws-a")
+    );
+    assert_eq!(app.workspaces.tabs.len(), 1);
+    assert_eq!(
+        app.workspaces.tabs[0].root.session_ids(),
+        vec!["s-a".to_string()]
+    );
+    assert_eq!(app.pool.ordered_sessions().len(), 2);
+    assert!(
+        app.pool
+            .get("s-a")
+            .unwrap()
+            .parser
+            .lock()
+            .unwrap()
+            .screen()
+            .contents()
+            .contains("MARKER-A"),
+        "s-a parser was respawned by swap back"
+    );
+
+    // The first visit to ws-b spawned one fresh agent; mark it, then prove
+    // the return trip restores that same agent instead of respawning.
+    click_row(&mut app, ws_b_idx);
+    assert_eq!(
+        app.workspaces.active_workspace_name.as_deref(),
+        Some("ws-b")
+    );
+    let sb_live = app.workspaces.tabs[0].root.session_ids()[0].clone();
+    {
+        let sess = app.pool.get(&sb_live).unwrap();
+        let mut p = sess.parser.lock().unwrap();
+        p.process(b"MARKER-B\r\n");
+    }
+    click_row(&mut app, ws_a_idx);
+    click_row(&mut app, ws_b_idx);
+    assert_eq!(
+        app.workspaces.tabs[0].root.session_ids(),
+        vec![sb_live.clone()]
+    );
+    assert_eq!(app.pool.ordered_sessions().len(), 2);
+    assert!(
+        app.pool
+            .get(&sb_live)
+            .unwrap()
+            .parser
+            .lock()
+            .unwrap()
+            .screen()
+            .contents()
+            .contains("MARKER-B"),
+        "ws-b agent was respawned by swap back"
+    );
+
+    // A shelved agent reveals its workspace when activated from Sessions.
+    click_row(&mut app, ws_a_idx);
+    assert_eq!(
+        app.workspaces.active_workspace_name.as_deref(),
+        Some("ws-a")
+    );
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let sb_row = app
+        .workspace_ui
+        .sidebar_session_row_rects
+        .iter()
+        .find(|(idx, _)| {
+            app.pool
+                .ordered_sessions()
+                .get(*idx)
+                .is_some_and(|s| s.id == sb_live)
+        })
+        .map(|(_, r)| *r)
+        .unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sb_row.x + 1,
+        row: sb_row.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(
+        app.workspaces.active_workspace_name.as_deref(),
+        Some("ws-b")
+    );
+    assert_eq!(
+        app.workspaces.tabs[app.workspaces.active_tab_idx].focused_session_id,
+        sb_live
+    );
+
+    app.pool.kill_all();
+}
+
+#[test]
+fn integration_split_panes_match_pty_size() {
+    let dir = tempdir().unwrap();
+    let app_dir = dir.path().join("size_proj");
+    fs::create_dir_all(&app_dir).unwrap();
+    let paths = AppPaths::from_root(dir.path().join("spog_size"));
+    paths.ensure_dirs().unwrap();
+    let cfg = AppConfig {
+        onboarding_complete: true,
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::load_or_init(paths, tx).unwrap();
+    let shell_cmd = SessionPool::default_shell_cmd();
+
+    app.pool
+        .spawn_session(SessionSpawnSpec {
+            id: "s-1".to_string(),
+            title: "s-1".to_string(),
+            project_dir: app_dir,
+            harness_id: "shell".to_string(),
+            preset_name: "Default".to_string(),
+            resolved_cmd: shell_cmd,
+            args: vec![],
+            extra_args: vec![],
+            rows: 24,
+            cols: 80,
+        })
+        .unwrap();
+    app.workspaces.tabs.push(Tab {
+        id: "tab-1".to_string(),
+        title: "size".to_string(),
+        root: LayoutNode::Leaf {
+            session_id: "s-1".to_string(),
+        },
+        focused_session_id: "s-1".to_string(),
+    });
+    app.workspaces.active_tab_idx = 0;
+    app.screen = AppScreen::Workspace;
+
+    // Wide viewport like a real monitor, then a vertical split.
+    let mut terminal = Terminal::new(TestBackend::new(200, 50)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    app.execute_action(Action::SplitVertical);
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    assert_eq!(app.workspace_ui.pane_rects.len(), 2);
+    for (id, rect) in app.workspace_ui.pane_rects.clone() {
+        let (rows, cols) = app
+            .pool
+            .get(&id)
+            .unwrap()
+            .parser
+            .lock()
+            .unwrap()
+            .screen()
+            .size();
+        assert_eq!(
+            (rows, cols),
+            (rect.height, rect.width),
+            "pane {id} parser {rows}x{cols} vs rect {}x{}",
+            rect.height,
+            rect.width
+        );
+    }
+
+    app.pool.kill_all();
+}
+
+static OPENED_URLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn stub_url_opener(url: &str) -> anyhow::Result<()> {
+    OPENED_URLS.lock().unwrap().push(url.to_string());
+    Ok(())
+}
+
+#[test]
+fn integration_ctrl_click_opens_pane_links() {
+    OPENED_URLS.lock().unwrap().clear();
+    let dir = tempdir().unwrap();
+    let app_dir = dir.path().join("link_proj");
+    fs::create_dir_all(&app_dir).unwrap();
+    let paths = AppPaths::from_root(dir.path().join("spog_link"));
+    paths.ensure_dirs().unwrap();
+    let cfg = AppConfig {
+        onboarding_complete: true,
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::load_or_init(paths, tx).unwrap();
+    app.url_opener = stub_url_opener;
+    let shell_cmd = SessionPool::default_shell_cmd();
+
+    app.pool
+        .spawn_session(SessionSpawnSpec {
+            id: "s-1".to_string(),
+            title: "s-1".to_string(),
+            project_dir: app_dir,
+            harness_id: "shell".to_string(),
+            preset_name: "Default".to_string(),
+            resolved_cmd: shell_cmd,
+            args: vec![],
+            extra_args: vec![],
+            rows: 6,
+            cols: 118,
+        })
+        .unwrap();
+    app.workspaces.tabs.push(Tab {
+        id: "tab-1".to_string(),
+        title: "link".to_string(),
+        root: LayoutNode::Leaf {
+            session_id: "s-1".to_string(),
+        },
+        focused_session_id: "s-1".to_string(),
+    });
+    app.workspaces.active_tab_idx = 0;
+    app.screen = AppScreen::Workspace;
+    app.workspace_ui.sidebar_open = false;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let inner = app.workspace_ui.pane_rects[0].1;
+
+    {
+        let sess = app.pool.get("s-1").unwrap();
+        let mut p = sess.parser.lock().unwrap();
+        p.screen_mut().set_size(inner.height, inner.width);
+        p.process(b"see https://example.com/x?a=1 here\r\n");
+    }
+
+    // Locate the fed URL in the live screen (the shell may have printed
+    // a prompt first, shifting it right or down).
+    let (url_row, url_col) = {
+        let sess = app.pool.get("s-1").unwrap();
+        let p = sess.parser.lock().unwrap();
+        let (rows, cols) = p.screen().size();
+        let mut found = None;
+        for r in 0..rows {
+            let mut line = String::new();
+            for c in 0..cols {
+                if let Some(cell) = p.screen().cell(r, c) {
+                    if !cell.is_wide_continuation() {
+                        line.push_str(cell.contents());
+                    }
+                }
+            }
+            if let Some(i) = line.find("https://") {
+                found = Some((r, i as u16));
+                break;
+            }
+        }
+        found.expect("fed URL missing from parser screen")
+    };
+
+    // Ctrl+Click on the link opens exactly that URL.
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: inner.x + url_col + 6,
+        row: inner.y + url_row,
+        modifiers: KeyModifiers::CONTROL,
+    }));
+    assert_eq!(
+        *OPENED_URLS.lock().unwrap(),
+        vec!["https://example.com/x?a=1".to_string()]
+    );
+    assert!(app
+        .workspace_ui
+        .toast
+        .as_deref()
+        .is_some_and(|t| t.contains("Opened https://example.com/x?a=1")));
+
+    // Ctrl+Click on plain text and plain clicks on links open nothing.
+    for (column, row, modifiers) in [
+        (inner.x, inner.y, KeyModifiers::CONTROL),
+        (inner.x + url_col + 6, inner.y + url_row, KeyModifiers::NONE),
+    ] {
+        app.handle_app_event(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers,
+        }));
+    }
+    assert_eq!(OPENED_URLS.lock().unwrap().len(), 1);
+
+    app.pool.kill_all();
+}
+
+#[test]
+fn integration_held_keys_repeat_into_modal_inputs() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().join("spog_repeat"));
+    paths.ensure_dirs().unwrap();
+    let cfg = AppConfig {
+        onboarding_complete: true,
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::load_or_init(paths, tx).unwrap();
+    app.screen = AppScreen::Workspace;
+    app.modal = Some(ActiveModal::SaveWorkspace {
+        name_input: String::new(),
+    });
+
+    // Press 'a', auto-repeat 'b', auto-repeat Backspace -> "a".
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+    )));
+    let mut repeat_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE);
+    repeat_b.kind = KeyEventKind::Repeat;
+    app.handle_app_event(AppEvent::Key(repeat_b));
+    let mut repeat_bs = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+    repeat_bs.kind = KeyEventKind::Repeat;
+    app.handle_app_event(AppEvent::Key(repeat_bs));
+
+    if let Some(ActiveModal::SaveWorkspace { name_input }) = &app.modal {
+        assert_eq!(name_input, "a");
+    } else {
+        panic!("SaveWorkspace modal unexpectedly closed");
+    }
+
+    app.pool.kill_all();
+}
+
+#[test]
+fn integration_first_render_syncs_pane_sizes() {
+    let dir = tempdir().unwrap();
+    let app_dir = dir.path().join("cold_proj");
+    fs::create_dir_all(&app_dir).unwrap();
+    let paths = AppPaths::from_root(dir.path().join("spog_cold"));
+    paths.ensure_dirs().unwrap();
+    let cfg = AppConfig {
+        onboarding_complete: true,
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::load_or_init(paths, tx).unwrap();
+    let shell_cmd = SessionPool::default_shell_cmd();
+
+    // Cold start: split view exists before any render established the
+    // real terminal size, so the viewport is still the 120x40 default.
+    for id in ["s-1", "s-2"] {
+        app.pool
+            .spawn_session(SessionSpawnSpec {
+                id: id.to_string(),
+                title: id.to_string(),
+                project_dir: app_dir.clone(),
+                harness_id: "shell".to_string(),
+                preset_name: "Default".to_string(),
+                resolved_cmd: shell_cmd.clone(),
+                args: vec![],
+                extra_args: vec![],
+                rows: 24,
+                cols: 80,
+            })
+            .unwrap();
+    }
+    app.workspaces.tabs.push(Tab {
+        id: "tab-1".to_string(),
+        title: "cold".to_string(),
+        root: LayoutNode::Split {
+            direction: SplitDirection::Vertical,
+            ratio: 50,
+            first: Box::new(LayoutNode::Leaf {
+                session_id: "s-1".to_string(),
+            }),
+            second: Box::new(LayoutNode::Leaf {
+                session_id: "s-2".to_string(),
+            }),
+        },
+        focused_session_id: "s-1".to_string(),
+    });
+    app.workspaces.active_tab_idx = 0;
+    app.screen = AppScreen::Workspace;
+    assert_eq!(
+        (app.viewport_size.width, app.viewport_size.height),
+        (120, 40)
+    );
+
+    // One render at the real size heals every pane to fill its rect.
+    let mut terminal = Terminal::new(TestBackend::new(200, 50)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.workspace_ui.pane_rects.len(), 2);
+    for (id, rect) in app.workspace_ui.pane_rects.clone() {
+        let (rows, cols) = app
+            .pool
+            .get(&id)
+            .unwrap()
+            .parser
+            .lock()
+            .unwrap()
+            .screen()
+            .size();
+        assert_eq!(
+            (rows, cols),
+            (rect.height, rect.width),
+            "cold pane {id} parser {rows}x{cols} vs rect {}x{}",
+            rect.height,
+            rect.width
+        );
+    }
 
     app.pool.kill_all();
 }

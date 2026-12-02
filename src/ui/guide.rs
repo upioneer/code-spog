@@ -95,6 +95,7 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
             (
                 "What a Saved Workspace Captures",
                 &[
+                    "Switching workspaces never stops your agents: hidden sessions keep running and resume live on swap-back.",
                     "[Save WS] inside Workspace snapshots ALL currently open tabs, splits, and parked sessions.",
                     "For a clean single-tab workspace, save from Launcher ([W] -> [N] or [New WS (Ctrl+W)]), or close extra tabs [x] before clicking [Save WS].",
                     "In Workspaces: [Enter] replaces open tabs with the selected workspace; [A] Add appends a different saved workspace's tabs alongside current ones.",
@@ -128,6 +129,9 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                     "Mouse Wheel Up/Down over any pane scrolls its 2,000-line history buffer.",
                     "[SCROLL +N] appears in the pane border so you know you are viewing history.",
                     "Hold Shift + Wheel to force host scrollback even in mouse-aware apps.",
+                    "Drag the bright block on any pane's right border to scrub history; click the border to jump.",
+                    "Ctrl+Click any http(s) link inside a pane to open it in your browser.",
+                    "Shift+Drag selects pane text with your terminal so you can copy it (bypasses mouse capture).",
                 ],
             ),
             (

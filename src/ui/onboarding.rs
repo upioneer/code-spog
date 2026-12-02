@@ -63,6 +63,8 @@ pub struct OnboardingState {
     pub path_status: PathCheckStatus,
     pub status_msg: Option<String>,
     pub launcher_nav_rect: Option<Rect>,
+    pub workspace_nav_rect: Option<Rect>,
+    pub live_session_count: usize,
     pub folder_row_rects: Vec<(usize, Rect)>,
     pub harness_row_rects: Vec<(usize, Rect)>,
     pub add_folder_btn_rect: Option<Rect>,
@@ -82,6 +84,8 @@ impl Default for OnboardingState {
             path_status: PathCheckStatus::default(),
             status_msg: None,
             launcher_nav_rect: None,
+            workspace_nav_rect: None,
+            live_session_count: 0,
             folder_row_rects: Vec::new(),
             harness_row_rects: Vec::new(),
             add_folder_btn_rect: None,
@@ -124,6 +128,7 @@ pub fn render_onboarding(
     theme: &ResolvedTheme,
 ) {
     state.launcher_nav_rect = None;
+    state.workspace_nav_rect = None;
     state.folder_row_rects.clear();
     state.harness_row_rects.clear();
     state.add_folder_btn_rect = None;
@@ -137,41 +142,73 @@ pub fn render_onboarding(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(1),
             Constraint::Length(8),
-            Constraint::Length(3),
             Constraint::Min(10),
             Constraint::Length(1),
         ])
         .split(area);
 
-    // Header logo (1 blank top row, 6 gradient + shadow logo lines)
-    let logo = Paragraph::new(build_hero_logo_lines(theme)).alignment(Alignment::Center);
-    frame.render_widget(logo, chunks[0]);
+    // Top row: Brand/step on left + normalized 3-stage navigation pill in top-right corner
+    let top_area = chunks[0];
+    let version = option_env!("GIT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    let left_brand = format!(" CODE SPOG v{} ", version);
+    let left_sub = format!("  |  {}", state.step.subtitle());
+    let stage1 = " [Setup] ";
+    let sep = " • ";
+    let stage2 = " Launcher ";
+    let stage3 = if state.live_session_count > 0 {
+        format!(" Workspace ({} live) ", state.live_session_count)
+    } else {
+        " Workspace ".to_string()
+    };
 
-    // Global 3-stage navigation pill + Setup step progress
-    let nav_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.mux.pane_border_inactive));
-    let nav_inner = nav_block.inner(chunks[1]);
-    frame.render_widget(nav_block, chunks[1]);
-
-    let stage1 = " [1. Setup] ";
-    let sep1 = "  >  ";
-    let stage2 = " 2. Launcher ";
-    let sep2 = "  >  ";
-    let stage3 = " 3. Workspace ";
-    let sub = format!("   |   {}", state.step.subtitle());
-    let total_w =
-        (stage1.len() + sep1.len() + stage2.len() + sep2.len() + stage3.len() + sub.len()) as u16;
-    let start_x = nav_inner
+    let nav_w = (stage1.chars().count()
+        + sep.chars().count()
+        + stage2.chars().count()
+        + sep.chars().count()
+        + stage3.chars().count()) as u16;
+    let right_end = top_area.x.saturating_add(top_area.width);
+    let min_left_end = top_area
         .x
-        .saturating_add(nav_inner.width.saturating_sub(total_w) / 2);
-    let stage2_x = start_x.saturating_add((stage1.len() + sep1.len()) as u16);
-    if nav_inner.height > 0 {
-        state.launcher_nav_rect = Some(Rect::new(stage2_x, nav_inner.y, stage2.len() as u16, 1));
+        .saturating_add((left_brand.len() + left_sub.len()) as u16);
+    let nav_x = right_end.saturating_sub(nav_w).max(min_left_end + 1);
+    let filler_len = nav_x.saturating_sub(min_left_end) as usize;
+
+    let stage2_x = nav_x.saturating_add((stage1.chars().count() + sep.chars().count()) as u16);
+    let stage3_x = stage2_x.saturating_add((stage2.chars().count() + sep.chars().count()) as u16);
+    if top_area.height > 0 {
+        state.launcher_nav_rect = Some(Rect::new(
+            stage2_x,
+            top_area.y,
+            stage2.chars().count() as u16,
+            1,
+        ));
+        state.workspace_nav_rect = Some(Rect::new(
+            stage3_x,
+            top_area.y,
+            stage3.chars().count() as u16,
+            1,
+        ));
     }
-    let nav_line = Line::from(vec![
+
+    let ws_stage_style = if state.live_session_count > 0 {
+        Style::default()
+            .fg(theme.mux.status_running)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.base.secondary)
+    };
+    let top_line = Line::from(vec![
+        Span::styled(
+            left_brand,
+            Style::default()
+                .bg(theme.base.primary)
+                .fg(theme.base.bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(left_sub, Style::default().fg(theme.base.secondary)),
+        Span::raw(" ".repeat(filler_len)),
         Span::styled(
             stage1,
             Style::default()
@@ -179,21 +216,21 @@ pub fn render_onboarding(
                 .bg(theme.base.primary)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(sep1, Style::default().fg(theme.base.secondary)),
+        Span::styled(sep, Style::default().fg(theme.base.secondary)),
         Span::styled(
             stage2,
             Style::default()
                 .fg(theme.base.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(sep2, Style::default().fg(theme.base.secondary)),
-        Span::styled(stage3, Style::default().fg(theme.base.secondary)),
-        Span::styled(sub, Style::default().fg(theme.base.secondary)),
+        Span::styled(sep, Style::default().fg(theme.base.secondary)),
+        Span::styled(stage3, ws_stage_style),
     ]);
-    frame.render_widget(
-        Paragraph::new(nav_line).alignment(Alignment::Center),
-        nav_inner,
-    );
+    frame.render_widget(Paragraph::new(top_line), top_area);
+
+    // Header logo (1 blank top row, 6 gradient + shadow logo lines)
+    let logo = Paragraph::new(build_hero_logo_lines(theme)).alignment(Alignment::Center);
+    frame.render_widget(logo, chunks[1]);
 
     // Step Body
     let body_block = Block::default()
@@ -546,15 +583,15 @@ pub fn render_onboarding(
     } else {
         match state.step {
             OnboardingStep::Folders => {
-                "Space/Click: Toggle folder | A: Browse/Paste | Enter: Next | Esc: Open Launcher"
+                "Toggle (Space/Click) | Browse/Paste (A) | Next (Enter) | Launcher (Esc)"
                     .to_string()
             }
             OnboardingStep::DefaultHarness => {
-                "Up/Down/Click: Choose default | Enter: Next | Backspace: Back | Esc: Open Launcher"
+                "Choose (Up/Down/Click) | Next (Enter) | Back (Backspace) | Launcher (Esc)"
                     .to_string()
             }
             OnboardingStep::Ready => {
-                "Enter/L: Open Launcher | ?: Quick Guide | P: PATH | T: Theme | K: Keymap | Backspace: Back"
+                "Open Launcher (Enter/L) | Quick Guide (?) | PATH (P) | Theme (T) | Keymap (K) | Back (Backspace)"
                     .to_string()
             }
         }

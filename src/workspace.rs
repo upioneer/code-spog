@@ -299,6 +299,17 @@ pub struct WorkspaceSnapshot {
     pub sessions: Vec<SessionSpecSnapshot>,
 }
 
+pub const LAST_SESSION_NAME: &str = "Last Session";
+
+/// A hidden workspace whose sessions stay alive in the pool.
+#[derive(Debug, Clone, Default)]
+pub struct ShelvedWorkspace {
+    pub display_name: String,
+    pub tabs: Vec<Tab>,
+    pub active_tab_idx: usize,
+    pub parked_session_ids: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct WorkspaceManager {
     pub tabs: Vec<Tab>,
@@ -306,6 +317,7 @@ pub struct WorkspaceManager {
     pub parked_session_ids: Vec<String>,
     pub active_workspace_name: Option<String>,
     next_tab_seq: usize,
+    shelved: std::collections::HashMap<String, ShelvedWorkspace>,
 }
 
 impl WorkspaceManager {
@@ -389,28 +401,80 @@ impl WorkspaceManager {
         self.active_tab_idx = self.tabs.len() - 1;
     }
 
+    fn shelve_key(name: &str) -> String {
+        name.to_ascii_lowercase()
+    }
+
+    /// Parks the live view under its workspace name so its agents keep
+    /// running while hidden. Anonymous views have no address and are left
+    /// in place for the caller to handle.
+    pub fn shelve_active_view(&mut self) {
+        let Some(name) = self.active_workspace_name.clone() else {
+            return;
+        };
+        if self.tabs.is_empty() {
+            return;
+        }
+        let view = ShelvedWorkspace {
+            display_name: name.clone(),
+            tabs: std::mem::take(&mut self.tabs),
+            active_tab_idx: self.active_tab_idx,
+            parked_session_ids: std::mem::take(&mut self.parked_session_ids),
+        };
+        self.shelved.insert(Self::shelve_key(&name), view);
+        self.active_tab_idx = 0;
+    }
+
+    /// Restores a shelved live view, replacing the current tabs.
+    pub fn restore_shelved(&mut self, name: &str) -> bool {
+        let Some(view) = self.shelved.remove(&Self::shelve_key(name)) else {
+            return false;
+        };
+        self.tabs = view.tabs;
+        self.active_tab_idx = view.active_tab_idx.min(self.tabs.len().saturating_sub(1));
+        self.parked_session_ids = view.parked_session_ids;
+        true
+    }
+
+    pub fn drop_shelved(&mut self, name: &str) {
+        self.shelved.remove(&Self::shelve_key(name));
+    }
+
+    /// Display name of the hidden workspace holding a session, if any.
+    pub fn shelved_workspace_for_session(&self, session_id: &str) -> Option<String> {
+        self.shelved
+            .values()
+            .find(|view| {
+                view.parked_session_ids.iter().any(|id| id == session_id)
+                    || view
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.root.session_ids().iter().any(|s| s == session_id))
+            })
+            .map(|view| view.display_name.clone())
+    }
+
     pub fn remove_session_references(&mut self, session_id: &str) {
-        self.parked_session_ids.retain(|id| id != session_id);
-        let mut tab_idx = 0;
-        while tab_idx < self.tabs.len() {
-            let ids = self.tabs[tab_idx].root.session_ids();
-            if ids.iter().any(|id| id == session_id) {
-                if ids.len() <= 1 {
-                    self.tabs.remove(tab_idx);
-                    if self.active_tab_idx >= self.tabs.len() && !self.tabs.is_empty() {
-                        self.active_tab_idx = self.tabs.len() - 1;
-                    }
-                    continue;
-                } else {
-                    self.tabs[tab_idx].root.remove_leaf(session_id);
-                    if self.tabs[tab_idx].focused_session_id == session_id {
-                        if let Some(first) = self.tabs[tab_idx].root.session_ids().first() {
-                            self.tabs[tab_idx].focused_session_id = first.clone();
-                        }
-                    }
-                }
+        purge_session_from_view(
+            &mut self.tabs,
+            &mut self.active_tab_idx,
+            &mut self.parked_session_ids,
+            session_id,
+        );
+        let mut emptied = Vec::new();
+        for (key, view) in self.shelved.iter_mut() {
+            purge_session_from_view(
+                &mut view.tabs,
+                &mut view.active_tab_idx,
+                &mut view.parked_session_ids,
+                session_id,
+            );
+            if view.tabs.is_empty() && view.parked_session_ids.is_empty() {
+                emptied.push(key.clone());
             }
-            tab_idx += 1;
+        }
+        for key in emptied {
+            self.shelved.remove(&key);
         }
     }
 
@@ -418,7 +482,23 @@ impl WorkspaceManager {
         let mut sessions = Vec::new();
         let mut index_of = std::collections::HashMap::new();
 
+        // Only sessions reachable from this view belong in its snapshot;
+        // hidden workspaces keep their own live sessions in the pool.
+        let mut referenced = std::collections::HashSet::new();
+        for tab in &self.tabs {
+            for id in tab.root.session_ids() {
+                referenced.insert(id);
+            }
+            referenced.insert(tab.focused_session_id.clone());
+        }
+        for id in &self.parked_session_ids {
+            referenced.insert(id.clone());
+        }
+
         for s in pool.ordered_sessions() {
+            if !referenced.contains(&s.id) {
+                continue;
+            }
             let idx = sessions.len();
             index_of.insert(s.id.clone(), idx);
             sessions.push(SessionSpecSnapshot {
@@ -460,7 +540,7 @@ impl WorkspaceManager {
     }
 
     pub fn save_last_session(&self, paths: &AppPaths, pool: &SessionPool) -> Result<()> {
-        let snap = self.to_snapshot("Last Session", pool);
+        let snap = self.to_snapshot(LAST_SESSION_NAME, pool);
         let serialized = toml::to_string_pretty(&snap)?;
         write_atomic(&paths.last_session_file, &serialized)
     }
@@ -521,6 +601,36 @@ impl WorkspaceManager {
                 .with_context(|| format!("Failed to delete {}", file.display()))?;
         }
         Ok(())
+    }
+}
+
+fn purge_session_from_view(
+    tabs: &mut Vec<Tab>,
+    active_idx: &mut usize,
+    parked: &mut Vec<String>,
+    session_id: &str,
+) {
+    parked.retain(|id| id != session_id);
+    let mut tab_idx = 0;
+    while tab_idx < tabs.len() {
+        let ids = tabs[tab_idx].root.session_ids();
+        if ids.iter().any(|id| id == session_id) {
+            if ids.len() <= 1 {
+                tabs.remove(tab_idx);
+                if *active_idx >= tabs.len() && !tabs.is_empty() {
+                    *active_idx = tabs.len() - 1;
+                }
+                continue;
+            } else {
+                tabs[tab_idx].root.remove_leaf(session_id);
+                if tabs[tab_idx].focused_session_id == session_id {
+                    if let Some(first) = tabs[tab_idx].root.session_ids().first() {
+                        tabs[tab_idx].focused_session_id = first.clone();
+                    }
+                }
+            }
+        }
+        tab_idx += 1;
     }
 }
 

@@ -2,8 +2,8 @@ use crate::clipboard::{
     extract_clipboard_for_harness, run_clipboard_cleanup, CleanupTrigger, SmartPasteResult,
 };
 use crate::config::{
-    normalize_project_key, AppConfig, AppPaths, ClipboardStorageMode, KeymapPreset, Pane2Memory,
-    ProjectHarnessMemory, MAX_STORED_RECENTS,
+    normalize_project_key, AppConfig, AppPaths, ClipboardStorageMode, KeymapPreset, LandingScreen,
+    Pane2Memory, ProjectHarnessMemory, MAX_STORED_RECENTS,
 };
 use crate::discovery::{
     discover_projects, filter_projects, missing_parent_folders, ProjectEntry, ProjectGroup,
@@ -44,10 +44,12 @@ use crate::ui::workspace_wizard::{
     WizardLayoutTemplate, WorkspaceWizardState, WorkspaceWizardStep,
 };
 use crate::updater::UpdateEvent;
-use crate::widgets::pty_view::{key_event_to_pty_bytes, mouse_event_to_pty_bytes};
+use crate::widgets::pty_view::{
+    key_event_to_pty_bytes, mouse_event_to_pty_bytes, scrollbar_offset_for_row, url_at_cell,
+};
 use crate::workspace::{
     hydrate_layout_node, LayoutNode, LayoutRecipe, SessionSpecSnapshot, SnapshotNode,
-    SplitDirection, Tab, TabSnapshot, WorkspaceManager, WorkspaceSnapshot,
+    SplitDirection, Tab, TabSnapshot, WorkspaceManager, WorkspaceSnapshot, LAST_SESSION_NAME,
 };
 use anyhow::Result;
 use crossterm::event::{
@@ -91,6 +93,7 @@ pub struct App {
     pub modal: Option<ActiveModal>,
     pub workspace_tip_shown: bool,
     pub should_quit: bool,
+    pub url_opener: fn(&str) -> Result<()>,
     pub viewport_size: Rect,
     pub update_available: Option<String>,
     update_tx: mpsc::UnboundedSender<UpdateEvent>,
@@ -195,6 +198,7 @@ impl App {
             modal: None,
             workspace_tip_shown: false,
             should_quit: false,
+            url_opener: open_url_external,
             viewport_size: Rect::new(0, 0, 120, 40),
             update_available: None,
             update_tx,
@@ -202,7 +206,48 @@ impl App {
             scaffold_download_rx: None,
         };
         app.sync_cockpit_inspector_for_selection();
+        app.apply_startup_landing();
         Ok(app)
+    }
+
+    fn apply_startup_landing(&mut self) {
+        if !self.config.onboarding_complete && self.config.landing_screen == LandingScreen::Launcher
+        {
+            return;
+        }
+        match self.config.landing_screen {
+            LandingScreen::Setup => {
+                self.onboarding.step = OnboardingStep::Folders;
+                self.onboarding.path_status = detect_current_exe_path_status();
+                self.onboarding.status_msg = None;
+                self.screen = AppScreen::Onboarding;
+            }
+            LandingScreen::Launcher => {
+                self.screen = AppScreen::Cockpit;
+            }
+            LandingScreen::Settings => {
+                self.screen = AppScreen::Cockpit;
+                self.modal = Some(ActiveModal::Settings { selected_row: 0 });
+            }
+            LandingScreen::Workspaces => {
+                self.screen = AppScreen::Cockpit;
+                self.modal = Some(ActiveModal::WorkspacesLauncher(Box::default()));
+            }
+            LandingScreen::Workspace => {
+                let res = if self.cockpit.has_last_session {
+                    self.resume_last_session()
+                } else {
+                    self.launch_selected_cockpit_project()
+                };
+                if let Err(err) = res {
+                    self.screen = AppScreen::Cockpit;
+                    self.cockpit.status_msg = Some(format!(
+                        "Could not auto-open Workspace ({}); landed in Launcher.",
+                        err
+                    ));
+                }
+            }
+        }
     }
 
     pub fn update_sender(&self) -> mpsc::UnboundedSender<UpdateEvent> {
@@ -211,9 +256,14 @@ impl App {
 
     pub fn render(&mut self, frame: &mut Frame<'_>) {
         let area = frame.size();
+        // Cold start syncs panes against the default viewport before the
+        // real terminal size is known; heal that (and any missed resize)
+        // the moment a render observes a new size.
+        let size_changed = self.viewport_size != area;
         self.viewport_size = area;
         match self.screen {
             AppScreen::Onboarding => {
+                self.onboarding.live_session_count = self.pool.ordered_sessions().len();
                 render_onboarding(
                     frame,
                     area,
@@ -268,6 +318,10 @@ impl App {
                 theme: &self.theme,
             };
             render_modal(frame, area, modal, &mctx);
+        }
+
+        if size_changed {
+            self.sync_pane_sizes();
         }
     }
 
@@ -1428,7 +1482,7 @@ impl App {
             KeyInputOutcome::Action(act) => self.execute_action(act),
             KeyInputOutcome::PrefixArmed => {
                 self.workspace_ui.toast = Some(
-                    "PREFIX: | SplitV, _ SplitH, c Tab, 1..9 Jump, w SaveWS, s Side, v Paste, p Palette, k Cockpit, q Quit".to_string(),
+                    "SplitV (|) | SplitH (_) | Tab (C) | Jump (1-9) | Save WS (W) | Sidebar (S) | Paste (V) | Palette (P) | Launcher (K) | Quit (Q)".to_string(),
                 );
             }
             KeyInputOutcome::PrefixCancelled => {
@@ -1798,7 +1852,7 @@ impl App {
                     *selected_row = selected_row.saturating_sub(1);
                 }
                 KeyCode::Down => {
-                    if *selected_row < 10 {
+                    if *selected_row < 11 {
                         *selected_row += 1;
                     }
                 }
@@ -1818,6 +1872,9 @@ impl App {
                             .selected_project_idx
                             .min(filtered_len.saturating_sub(1));
                         self.sync_cockpit_inspector_for_selection();
+                    } else if *selected_row == 6 {
+                        self.config.landing_screen = self.config.landing_screen.prev();
+                        let _ = self.config.save(&self.paths);
                     }
                 }
                 KeyCode::Char('-') | KeyCode::Char('_') if *selected_row == 5 => {
@@ -1901,6 +1958,10 @@ impl App {
                         self.sync_cockpit_inspector_for_selection();
                     }
                     6 => {
+                        self.config.landing_screen = self.config.landing_screen.next();
+                        let _ = self.config.save(&self.paths);
+                    }
+                    7 => {
                         keep_modal = false;
                         self.modal = Some(ActiveModal::ManageFolders {
                             section: 0,
@@ -1909,24 +1970,24 @@ impl App {
                             status_msg: None,
                         });
                     }
-                    7 => {
+                    8 => {
                         keep_modal = false;
                         self.onboarding.step = OnboardingStep::Folders;
                         self.onboarding.path_status = detect_current_exe_path_status();
                         self.onboarding.status_msg = None;
                         self.screen = AppScreen::Onboarding;
                     }
-                    8 => {
+                    9 => {
                         keep_modal = false;
                         self.open_update_check_modal();
                     }
-                    9 => {
+                    10 => {
                         keep_modal = false;
                         let msg = self.handle_add_to_path_action();
                         self.cockpit.status_msg = Some(msg.clone());
                         self.workspace_ui.toast = Some(msg);
                     }
-                    10 => {
+                    11 => {
                         keep_modal = false;
                         self.modal = Some(ActiveModal::QuickGuide { selected_idx: 0 });
                     }
@@ -1980,7 +2041,7 @@ impl App {
                         KeyCode::Esc => {
                             keep_modal = false;
                             if *return_to_settings {
-                                self.modal = Some(ActiveModal::Settings { selected_row: 6 });
+                                self.modal = Some(ActiveModal::Settings { selected_row: 7 });
                             }
                         }
                         KeyCode::Tab | KeyCode::Right => {
@@ -3145,6 +3206,15 @@ impl App {
                     return;
                 }
             }
+            if let Some(setup_rect) = self.workspace_ui.setup_button_rect {
+                if rect_contains(setup_rect, mouse.column, mouse.row) {
+                    self.onboarding.step = OnboardingStep::Folders;
+                    self.onboarding.path_status = detect_current_exe_path_status();
+                    self.onboarding.status_msg = None;
+                    self.screen = AppScreen::Onboarding;
+                    return;
+                }
+            }
             if let Some(cockpit_rect) = self.workspace_ui.cockpit_button_rect {
                 if rect_contains(cockpit_rect, mouse.column, mouse.row) {
                     self.execute_action(Action::OpenCockpit);
@@ -3186,6 +3256,99 @@ impl App {
                     break;
                 }
             }
+            // Ctrl+Click on an http(s) link inside a pane opens it in the
+            // OS browser and consumes the gesture; other Ctrl+Clicks fall
+            // through to normal routing below.
+            if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+                for (sess_id, rect) in &self.workspace_ui.pane_rects {
+                    if !rect_contains(*rect, mouse.column, mouse.row) {
+                        continue;
+                    }
+                    let rel_row = mouse.row.saturating_sub(rect.y);
+                    let rel_col = mouse.column.saturating_sub(rect.x);
+                    let url = self.pool.get(sess_id).and_then(|s| {
+                        s.parser
+                            .lock()
+                            .ok()
+                            .and_then(|p| url_at_cell(p.screen(), rel_row, rel_col))
+                    });
+                    if let Some(url) = url {
+                        match (self.url_opener)(&url) {
+                            Ok(()) => {
+                                self.workspace_ui.toast = Some(format!("Opened {url}"));
+                            }
+                            Err(_) => {
+                                self.workspace_ui.toast =
+                                    Some(format!("Couldn't open link: {url}"));
+                            }
+                        }
+                        return;
+                    }
+                    break;
+                }
+            }
+            // Right-border scrollbar track: focus the pane, jump to the
+            // clicked position, and start a drag-scroll. The track sits
+            // outside the content rect, so child mouse apps never see it.
+            for (sess_id, rect) in &self.workspace_ui.pane_rects {
+                let sb_x = rect.x.saturating_add(rect.width);
+                if mouse.column == sb_x
+                    && mouse.row >= rect.y
+                    && mouse.row < rect.y.saturating_add(rect.height)
+                {
+                    self.workspace_ui.sidebar_focused = false;
+                    if let Some(tab) = self.workspaces.active_tab_mut() {
+                        tab.focused_session_id = sess_id.clone();
+                    }
+                    if let Some(session) = self.pool.get(sess_id) {
+                        let row = mouse.row.saturating_sub(rect.y) as usize;
+                        let off = scrollbar_offset_for_row(
+                            rect.height as usize,
+                            session.scrollback_max(),
+                            row,
+                        );
+                        session.set_scrollback(off);
+                    }
+                    self.workspace_ui.scrollbar_drag = Some(sess_id.clone());
+                    return;
+                }
+            }
+        }
+
+        // Scrollbar drag-scrub: row-only tracking, consumed so the child
+        // pty never receives spurious drags mid-gesture.
+        if matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left)) {
+            if let Some(drag_id) = self.workspace_ui.scrollbar_drag.clone() {
+                let drag_rect = self
+                    .workspace_ui
+                    .pane_rects
+                    .iter()
+                    .find(|(id, _)| *id == drag_id)
+                    .map(|(_, r)| *r);
+                if let Some(rect) = drag_rect {
+                    if let Some(session) = self.pool.get(&drag_id) {
+                        let row = (mouse.row.saturating_sub(rect.y) as usize)
+                            .min(rect.height.saturating_sub(1) as usize);
+                        let off = scrollbar_offset_for_row(
+                            rect.height as usize,
+                            session.scrollback_max(),
+                            row,
+                        );
+                        session.set_scrollback(off);
+                    }
+                } else {
+                    self.workspace_ui.scrollbar_drag = None;
+                }
+                return;
+            }
+        }
+
+        // Ending a scrollbar drag consumes the release; anything else must
+        // still reach the child (click completion) and host handlers below.
+        if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left))
+            && self.workspace_ui.scrollbar_drag.take().is_some()
+        {
+            return;
         }
 
         if matches!(
@@ -3290,6 +3453,19 @@ impl App {
             .is_some_and(|r| rect_contains(r, col, row))
         {
             self.finish_onboarding();
+            return;
+        }
+        if self
+            .onboarding
+            .workspace_nav_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            if !self.workspaces.tabs.is_empty() {
+                self.enter_workspace_screen();
+            } else {
+                self.onboarding.status_msg =
+                    Some("No live sessions yet; open Launcher to start a workspace.".to_string());
+            }
             return;
         }
         if self.onboarding.step == OnboardingStep::Folders {
@@ -3558,6 +3734,21 @@ impl App {
             let id = sess.id.clone();
             let title = sess.title.clone();
             if !self.workspaces.focus_session(&id) {
+                // A live agent hidden in another workspace is revealed by
+                // switching to it, not duplicated into the current view.
+                if let Some(ws_name) = self.workspaces.shelved_workspace_for_session(&id) {
+                    self.workspaces.shelve_active_view();
+                    if self.workspaces.restore_shelved(&ws_name) {
+                        self.workspaces.active_workspace_name = Some(ws_name.clone());
+                        self.workspaces.focus_session(&id);
+                        self.workspace_ui.sidebar_focused = false;
+                        self.workspace_ui.toast =
+                            Some(format!("Switched to workspace '{}'", ws_name));
+                        self.sync_pane_sizes();
+                        self.persist_last_session();
+                        return;
+                    }
+                }
                 self.workspaces.unpark_to_new_tab(id, title);
                 self.sync_pane_sizes();
             }
@@ -4583,6 +4774,10 @@ impl App {
                     if let Err(err) = WorkspaceManager::delete_named_workspace(&self.paths, slug) {
                         ws.status_msg = Some(format!("Delete failed: {}", err));
                     } else {
+                        // Without its file the name is unreachable, so drop
+                        // any shelved live view too; its sessions stay alive
+                        // in the pool, visible and killable under Sessions.
+                        self.workspaces.drop_shelved(&snap.name);
                         ws.selected_idx = ws.selected_idx.saturating_sub(1);
                         ws.status_msg = Some(format!("Deleted workspace '{}'", snap.name));
                     }
@@ -4997,6 +5192,11 @@ impl App {
                         wiz.status_msg = Some(format!("Save failed: {}", err));
                         return true;
                     }
+                    // A wizard rebuild is explicit fresh intent: evict any
+                    // shelved live view under this name so the new specs
+                    // launch. Evicted sessions stay alive in the pool,
+                    // visible and killable under Sessions.
+                    self.workspaces.drop_shelved(&snap.name);
                     match self.apply_snapshot(snap, false) {
                         Ok(()) => false,
                         Err(err) => {
@@ -5359,68 +5559,89 @@ impl App {
     }
 
     fn apply_snapshot(&mut self, snap: WorkspaceSnapshot, merge: bool) -> Result<()> {
+        if !merge
+            && !self.workspaces.tabs.is_empty()
+            && (self.workspaces.is_active_workspace_name(&snap.name)
+                || snap.name == LAST_SESSION_NAME)
+        {
+            // The target already matches the live view: rebuilding it would
+            // only kill running agents to respawn identical tabs.
+            return Ok(());
+        }
+
+        // Shelve the outgoing view so its agents keep running while hidden.
+        // A shelved target restores live with no respawn; otherwise the view
+        // is rebuilt from the snapshot without touching other sessions.
+        let mut restored = false;
         if !merge {
-            self.workspaces.tabs.clear();
-            self.workspaces.parked_session_ids.clear();
-            self.pool.kill_all();
-        }
-
-        let mut spawned_ids = Vec::with_capacity(snap.sessions.len());
-        let mut missing_dirs = 0usize;
-        for spec in &snap.sessions {
-            if !spec.project_dir.is_dir() {
-                missing_dirs += 1;
-            }
-            let id = self.spawn_project_session(
-                &spec.project_dir,
-                &spec.harness_id,
-                &spec.preset_name,
-                spec.extra_args.clone(),
-            )?;
-            spawned_ids.push(id);
-        }
-
-        for tab_snap in &snap.tabs {
-            if let Some(root) = hydrate_layout_node(&tab_snap.root, &spawned_ids) {
-                let focused = spawned_ids
-                    .get(tab_snap.focused_session_idx)
-                    .cloned()
-                    .or_else(|| root.session_ids().into_iter().next())
-                    .unwrap_or_default();
-                let id = self.workspaces.allocate_tab_id();
-                self.workspaces.tabs.push(Tab {
-                    id,
-                    title: tab_snap.title.clone(),
-                    root,
-                    focused_session_id: focused,
-                });
+            self.workspaces.shelve_active_view();
+            if self.workspaces.restore_shelved(&snap.name) {
+                restored = true;
+                self.workspaces.active_workspace_name = Some(snap.name.clone());
+            } else {
+                self.workspaces.tabs.clear();
+                self.workspaces.parked_session_ids.clear();
             }
         }
 
-        for parked_idx in &snap.parked_session_indices {
-            if let Some(id) = spawned_ids.get(*parked_idx) {
-                self.workspaces.parked_session_ids.push(id.clone());
+        if !restored {
+            let mut spawned_ids = Vec::with_capacity(snap.sessions.len());
+            let mut missing_dirs = 0usize;
+            for spec in &snap.sessions {
+                if !spec.project_dir.is_dir() {
+                    missing_dirs += 1;
+                }
+                let id = self.spawn_project_session(
+                    &spec.project_dir,
+                    &spec.harness_id,
+                    &spec.preset_name,
+                    spec.extra_args.clone(),
+                )?;
+                spawned_ids.push(id);
             }
-        }
 
-        if !self.workspaces.tabs.is_empty() && !merge {
-            self.workspaces.active_tab_idx =
-                snap.active_tab_idx.min(self.workspaces.tabs.len() - 1);
-        } else if !self.workspaces.tabs.is_empty() {
-            self.workspaces.active_tab_idx = self.workspaces.tabs.len() - 1;
-        }
-        if !merge || self.workspaces.active_workspace_name.is_none() {
-            self.workspaces.active_workspace_name = Some(snap.name);
+            for tab_snap in &snap.tabs {
+                if let Some(root) = hydrate_layout_node(&tab_snap.root, &spawned_ids) {
+                    let focused = spawned_ids
+                        .get(tab_snap.focused_session_idx)
+                        .cloned()
+                        .or_else(|| root.session_ids().into_iter().next())
+                        .unwrap_or_default();
+                    let id = self.workspaces.allocate_tab_id();
+                    self.workspaces.tabs.push(Tab {
+                        id,
+                        title: tab_snap.title.clone(),
+                        root,
+                        focused_session_id: focused,
+                    });
+                }
+            }
+
+            for parked_idx in &snap.parked_session_indices {
+                if let Some(id) = spawned_ids.get(*parked_idx) {
+                    self.workspaces.parked_session_ids.push(id.clone());
+                }
+            }
+
+            if !self.workspaces.tabs.is_empty() && !merge {
+                self.workspaces.active_tab_idx =
+                    snap.active_tab_idx.min(self.workspaces.tabs.len() - 1);
+            } else if !self.workspaces.tabs.is_empty() {
+                self.workspaces.active_tab_idx = self.workspaces.tabs.len() - 1;
+            }
+            if !merge || self.workspaces.active_workspace_name.is_none() {
+                self.workspaces.active_workspace_name = Some(snap.name.clone());
+            }
+            if missing_dirs > 0 {
+                self.workspace_ui.toast = Some(format!(
+                    "Warning: {} restored session dir(s) missing on disk; fell back to cwd",
+                    missing_dirs
+                ));
+            }
         }
         self.workspace_ui.sidebar_open = self.config.sidebar_open;
         self.workspace_ui.sidebar_focused = false;
         self.enter_workspace_screen();
-        if missing_dirs > 0 {
-            self.workspace_ui.toast = Some(format!(
-                "Warning: {} restored session dir(s) missing on disk; fell back to cwd",
-                missing_dirs
-            ));
-        }
         self.persist_last_session();
         Ok(())
     }
@@ -5550,7 +5771,7 @@ impl App {
         self.config.sidebar_open = self.workspace_ui.sidebar_open;
         let _ = self.config.save(&self.paths);
         self.persist_last_session();
-        self.pool.kill_all();
+        self.pool.shutdown_all();
         let _ = run_clipboard_cleanup(
             &self.config.clipboard.cleanup_policy,
             &self.paths.clips_dir,
@@ -5561,6 +5782,56 @@ impl App {
 
 fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
     col >= rect.x && col < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
+}
+
+/// Opens an `http(s)` URL with the OS default browser, detached.
+/// The URL is validated to a quote-free RFC 3986 subset so it always
+/// travels as one argument (never through a shell command line).
+fn open_url_external(url: &str) -> Result<()> {
+    if !(url.starts_with("http://") || url.starts_with("https://"))
+        || !url.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(
+                    ch,
+                    '-' | '_'
+                        | '.'
+                        | '~'
+                        | ':'
+                        | '/'
+                        | '?'
+                        | '#'
+                        | '['
+                        | ']'
+                        | '@'
+                        | '!'
+                        | '$'
+                        | '&'
+                        | '*'
+                        | '+'
+                        | ','
+                        | ';'
+                        | '='
+                        | '%'
+                )
+        })
+    {
+        anyhow::bail!("refusing to open non-http(s) URL");
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &format!("\"{url}\"")])
+            .spawn()?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5587,7 +5858,7 @@ mod tests {
         app.screen = AppScreen::Cockpit;
         terminal.draw(|f| app.render(f)).unwrap();
 
-        // 3. Workspace + Sidebar + Modal
+        // Workspace + Sidebar + Modal
         app.screen = AppScreen::Workspace;
         app.workspace_ui.sidebar_open = true;
         terminal.draw(|f| app.render(f)).unwrap();

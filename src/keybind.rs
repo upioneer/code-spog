@@ -315,6 +315,7 @@ fn format_key_spec(key: KeyEvent) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyEventKind;
 
     #[test]
     fn test_prefix_mode_sequence_and_passthrough() {
@@ -349,6 +350,21 @@ mod tests {
             engine.process_workspace_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE)),
             KeyInputOutcome::ExitedPassThrough
         );
+    }
+
+    #[test]
+    fn test_held_keys_repeat_through_prefix_mode() {
+        let mut engine = KeybindEngine::new(KeymapPreset::Prefix, &HashMap::new());
+        // Held (auto-repeat) keys must flow to the pty exactly like presses.
+        for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
+            let mut key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+            key.kind = kind;
+            assert_eq!(
+                engine.process_workspace_key(key),
+                KeyInputOutcome::ForwardToPty,
+                "kind {kind:?} was swallowed"
+            );
+        }
     }
 
     #[test]

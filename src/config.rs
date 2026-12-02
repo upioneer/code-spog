@@ -98,6 +98,51 @@ pub enum KeymapPreset {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum LandingScreen {
+    #[default]
+    Launcher,
+    Workspace,
+    Setup,
+    Workspaces,
+    Settings,
+}
+
+impl LandingScreen {
+    pub fn all() -> &'static [LandingScreen] {
+        &[
+            Self::Launcher,
+            Self::Workspace,
+            Self::Setup,
+            Self::Workspaces,
+            Self::Settings,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Launcher => "Launcher",
+            Self::Workspace => "Workspace (Last/Default)",
+            Self::Setup => "Setup (Onboarding)",
+            Self::Workspaces => "Workspaces Picker",
+            Self::Settings => "Settings",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|x| *x == self).unwrap_or(0);
+        all[(idx + 1) % all.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|x| *x == self).unwrap_or(0);
+        all[(idx + all.len() - 1) % all.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ClipboardStorageMode {
     #[default]
     GlobalScratch,
@@ -171,6 +216,8 @@ pub struct AppConfig {
     pub prompt_install_code_scaffold: bool,
     pub show_bottom_bar: bool,
     pub sidebar_open: bool,
+    #[serde(default)]
+    pub landing_screen: LandingScreen,
     pub reviewed_guide_topics: Vec<String>,
     pub project_memory: HashMap<String, ProjectHarnessMemory>,
 }
@@ -196,6 +243,7 @@ impl Default for AppConfig {
             prompt_install_code_scaffold: true,
             show_bottom_bar: true,
             sidebar_open: true,
+            landing_screen: LandingScreen::Launcher,
             reviewed_guide_topics: Vec::new(),
             project_memory: HashMap::new(),
         }

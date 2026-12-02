@@ -5,12 +5,15 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
 };
 use ratatui::prelude::{CrosstermBackend, Terminal};
 use std::io::{self, stdout, Stdout};
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+/// Window/tab title applied for the whole app session.
+pub const APP_WINDOW_TITLE: &str = "Code-SPOG";
 
 pub struct TuiManager {
     pub terminal: Terminal<CrosstermBackend<Stdout>>,
@@ -26,7 +29,8 @@ impl TuiManager {
             out,
             EnterAlternateScreen,
             EnableMouseCapture,
-            EnableBracketedPaste
+            EnableBracketedPaste,
+            SetTitle(APP_WINDOW_TITLE)
         )?;
         let backend = CrosstermBackend::new(out);
         let mut terminal = Terminal::new(backend)?;
@@ -88,30 +92,21 @@ pub enum AppEvent {
 pub struct EventHandler {
     rx: mpsc::UnboundedReceiver<AppEvent>,
     _task: tokio::task::JoinHandle<()>,
+    _input_task: tokio::task::JoinHandle<()>,
 }
 
 impl EventHandler {
     pub fn new(tick_rate: Duration) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(tick_rate);
-            loop {
-                let tick_fut = interval.tick();
-                let poll_fut = tokio::task::spawn_blocking(|| {
-                    if event::poll(Duration::from_millis(40)).unwrap_or(false) {
-                        event::read().ok()
-                    } else {
-                        None
-                    }
-                });
-
-                tokio::select! {
-                    _ = tick_fut => {
-                        if tx.send(AppEvent::Tick).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Some(evt)) = poll_fut => {
+        // Dedicated input loop: every crossterm event is forwarded the
+        // moment poll observes it. It must NEVER be raced against the
+        // tick (a lost race silently discards the in-flight keystroke),
+        // so input and ticks run as independent tasks.
+        let input_tx = tx.clone();
+        let input_task = tokio::task::spawn_blocking(move || loop {
+            match event::poll(Duration::from_millis(50)) {
+                Ok(true) => {
+                    if let Ok(evt) = event::read() {
                         let mapped = match evt {
                             CrosstermEvent::Key(key) if key.kind != KeyEventKind::Release => {
                                 Some(AppEvent::Key(key))
@@ -121,18 +116,45 @@ impl EventHandler {
                             CrosstermEvent::Resize(w, h) => Some(AppEvent::Resize(w, h)),
                             _ => None,
                         };
-                        if mapped.is_some_and(|app_evt| tx.send(app_evt).is_err()) {
+                        if mapped.is_some_and(|app_evt| input_tx.send(app_evt).is_err()) {
                             break;
                         }
                     }
                 }
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        });
+        let task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tick_rate);
+            loop {
+                interval.tick().await;
+                if tx.send(AppEvent::Tick).is_err() {
+                    break;
+                }
             }
         });
 
-        Self { rx, _task: task }
+        Self {
+            rx,
+            _task: task,
+            _input_task: input_task,
+        }
     }
 
     pub async fn next(&mut self) -> Option<AppEvent> {
         self.rx.recv().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_app_window_title_sequence() {
+        let mut buf = Vec::new();
+        execute!(buf, SetTitle(APP_WINDOW_TITLE)).unwrap();
+        assert_eq!(buf, b"\x1b]0;Code-SPOG\x07");
     }
 }
