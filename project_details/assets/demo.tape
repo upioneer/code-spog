@@ -9,7 +9,7 @@ Set Framerate 30
 
 # Sanitized capture invariant: all setup stays hidden and uses /tmp/vhs-demo.
 Hide
-Type `rm -rf /tmp/vhs-demo && mkdir -p /tmp/vhs-demo/projects/demo-api/.skills /tmp/vhs-demo/projects/demo-web /tmp/vhs-demo/dotfiles /tmp/vhs-demo/xdg-config/code-spog /tmp/vhs-demo/xdg-data`
+Type `rm -rf /tmp/vhs-demo && mkdir -p /tmp/vhs-demo/projects/demo-api/.skills /tmp/vhs-demo/projects/demo-web /tmp/vhs-demo/dotfiles /tmp/vhs-demo/xdg-config/code-spog /tmp/vhs-demo/xdg-data /tmp/vhs-demo/home`
 Enter
 Type `cat << 'EOF' > /tmp/vhs-demo/projects/demo-api/.skills/.lockfile.json`
 Enter
@@ -37,7 +37,17 @@ Type `theme = "default"`
 Enter
 Type `EOF`
 Enter
-Type `cp target/wsl/debug/code-spog /tmp/vhs-demo/code-spog && cd /tmp/vhs-demo && export XDG_CONFIG_HOME=/tmp/vhs-demo/xdg-config XDG_DATA_HOME=/tmp/vhs-demo/xdg-data && clear`
+Type `cat << 'EOF' > /tmp/vhs-demo/home/.bashrc`
+Enter
+Type `PS1='$ '`
+Enter
+Type `PROMPT_COMMAND=`
+Enter
+Type `EOF`
+Enter
+Type `touch /tmp/vhs-demo/home/.sudo_as_admin_successful`
+Enter
+Type `cp target/wsl/debug/code-spog /tmp/vhs-demo/code-spog && cd /tmp/vhs-demo && export XDG_CONFIG_HOME=/tmp/vhs-demo/xdg-config XDG_DATA_HOME=/tmp/vhs-demo/xdg-data HOME=/tmp/vhs-demo/home && clear`
 Enter
 Sleep 2s
 Show
@@ -67,7 +77,7 @@ Screenshot demo_main.png
 # Launch workspace with 70/30 split panes and default-open Unified Sidebar
 Enter
 Sleep 2500ms
-Type `echo "Code SPOG v0.3.0 Ready"`
+Type `echo "Code SPOG v0.4.0 Ready"`
 Enter
 Sleep 1500ms
 Screenshot demo_final.png

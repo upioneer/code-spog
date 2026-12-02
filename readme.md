@@ -13,7 +13,7 @@ The Single Pane of Glass for CLI Coding Agents.
 
 Code SPOG (`code-spog` and `spog`) is a Windows first (ConPTY), cross platform native Rust terminal multiplexer built specifically for CLI agentic coding workflows. It eliminates multi terminal setup friction and reboot recovery pain while maintaining visual, theme, and lockfile synergy with `code-scaffold`.
 
-![Code SPOG Demo](project_details/changelog/v0.3.0/demo.gif)
+![Code SPOG Demo](project_details/changelog/v0.4.0/demo.gif)
 
 ## Key Features (v0.3.0)
 
@@ -28,7 +28,7 @@ Code SPOG (`code-spog` and `spog`) is a Windows first (ConPTY), cross platform n
 * **In Place OTA Self Updater (`--update` / `[U]`) & Dual Binary Parity**: GitHub release checks (`--check`, `--dry-run`), interactive self update progress modal, and atomic sibling `code-spog` / `spog` synchronization.
 * **Smart Clipboard, Greenfield `Ctrl+N` & Cohesive Theme Engine**: PNG bitmap extraction with `paste_template` formatting and TTL cleanup, `code-scaffold` greenfield launch handoff, and all `27` built in RGB themes plus `code-scaffold` theme sync.
 
-![Code SPOG Onboarding](project_details/changelog/v0.3.0/demo_splash.png)
+![Code SPOG Onboarding](project_details/changelog/v0.4.0/demo_splash.png)
 
 ## Supported Release Targets (5 Target Matrix)
 
@@ -117,7 +117,7 @@ cargo test --all-features
 ## Roadmap & Changelog
 
 * See [roadmap.md](project_details/roadmap.md) for upcoming `code-scaffold` two way handoffs, cross harness context priming, Agent Chat Room, Boss agent orchestrator, and Telegram headless bridge plans.
-* See [v0.3.0 Changelog](project_details/changelog/v0.3.0/readme.md), [v0.2.1 Changelog](project_details/changelog/v0.2.1/readme.md), [v0.2.0 Changelog](project_details/changelog/v0.2.0/readme.md), and [v0.1.0 Changelog](project_details/changelog/v0.1.0/readme.md) for versioned release notes and captures.
+* See [v0.4.0 Changelog](project_details/changelog/v0.4.0/readme.md), [v0.3.0 Changelog](project_details/changelog/v0.3.0/readme.md), [v0.2.1 Changelog](project_details/changelog/v0.2.1/readme.md), [v0.2.0 Changelog](project_details/changelog/v0.2.0/readme.md), and [v0.1.0 Changelog](project_details/changelog/v0.1.0/readme.md) for versioned release notes and captures.
 
 ## Installed Agent Skills
 

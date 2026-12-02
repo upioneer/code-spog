@@ -38,7 +38,17 @@ if ($isWin) {
         $bridgePath = Join-Path $PWD 'run_tape.sh'
         [IO.File]::WriteAllText($bridgePath, $bridge + "`n")
         try {
-            wsl bash run_tape.sh
+            # vhs reports progress on stderr, which Windows PowerShell 5.1
+            # turns into a terminating error while $ErrorActionPreference is
+            # 'Stop'. Relax it for the native call only; the exit-code check
+            # below still enforces failure.
+            $prevEAP = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                wsl bash run_tape.sh
+            } finally {
+                $ErrorActionPreference = $prevEAP
+            }
             if ($LASTEXITCODE -ne 0) { throw "capture exited with code $LASTEXITCODE" }
         } finally {
             Remove-Item $bridgePath -Force -ErrorAction SilentlyContinue
