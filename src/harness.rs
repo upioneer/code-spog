@@ -257,7 +257,8 @@ pub fn curated_harnesses() -> Vec<HarnessDef> {
                 ArgumentPreset {
                     name: "Resume Last".to_string(),
                     args: vec!["--continue".to_string()],
-                    description: "Continue the most recent conversation".to_string(),
+                    description: "Resume last conversation for this WD (starts fresh if none)"
+                        .to_string(),
                 },
                 ArgumentPreset {
                     name: "Plan Mode".to_string(),
@@ -848,6 +849,271 @@ pub fn detect_most_recently_used_harness_in<'a>(
     best.map(|(_, _, h)| h)
 }
 
+pub fn default_agy_brain_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|b| {
+        b.home_dir()
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+    })
+}
+
+fn normalize_dir_for_match(raw: &str) -> String {
+    let s = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace("%20", " ")
+        .replace("%3A", ":")
+        .replace("%3a", ":");
+    let s = s
+        .strip_prefix("file:///")
+        .or_else(|| s.strip_prefix("file://"))
+        .unwrap_or(&s)
+        .replace('\\', "/");
+    let s = s.trim_end_matches('/');
+    // Handle Unix-style "/C:/path" from file:/// URIs on Windows.
+    let bytes = s.as_bytes();
+    let s = if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        &s[1..]
+    } else {
+        s
+    };
+    s.to_ascii_lowercase()
+}
+
+fn read_head_text(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; max_bytes];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn text_declares_workspace(content: &str, target_norm: &str) -> bool {
+    // Check explicit workspace header lines from agy transcripts / metadata JSON.
+    for line in content.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("workspaceuris")
+            || lower.contains("active workspaces")
+            || lower.contains("command working directory")
+            || lower.contains("workspace_dir")
+        {
+            let norm_line = line
+                .replace("\\\\", "/")
+                .replace('\\', "/")
+                .replace("%20", " ")
+                .replace("%3a", ":")
+                .replace("%3A", ":")
+                .to_ascii_lowercase();
+            // Match exact path boundary so "proj" does not match "proj-two".
+            let needle_plain = target_norm;
+            let needle_uri = format!("file:///{}", target_norm);
+            for needle in [needle_plain, needle_uri.as_str()] {
+                for (pos, _) in norm_line.match_indices(needle) {
+                    let after = norm_line.as_bytes().get(pos + needle.len()).copied();
+                    let ok_boundary = matches!(
+                        after,
+                        None | Some(b'/')
+                            | Some(b'"')
+                            | Some(b'\'')
+                            | Some(b' ')
+                            | Some(b'\n')
+                            | Some(b'\r')
+                            | Some(b']')
+                            | Some(b'}')
+                            | Some(b',')
+                            | Some(b'\\')
+                    );
+                    if ok_boundary {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // Also handle multi-line "Active Workspaces:\n- C:\dev\Projects\foo" blocks.
+    let mut in_active_ws = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("active workspaces") {
+            in_active_ws = true;
+            continue;
+        }
+        if in_active_ws {
+            if let Some(rest) = trimmed.strip_prefix("- ") {
+                if normalize_dir_for_match(rest) == target_norm {
+                    return true;
+                }
+            } else if !trimmed.is_empty() {
+                in_active_ws = false;
+            }
+        }
+    }
+    false
+}
+
+/// Finds the most recent `agy` conversation ID inside `brain_dir` whose recorded
+/// workspace matches `project_dir`, preventing global `--continue` cross-WD bleed.
+pub fn find_latest_agy_conversation_for_dir(
+    brain_dir: &Path,
+    project_dir: &Path,
+) -> Option<String> {
+    let target_norm = normalize_dir_for_match(&project_dir.to_string_lossy());
+    if target_norm.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<(SystemTime, String, PathBuf)> = fs::read_dir(brain_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_dir() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let transcript = p
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            let meta = p.join("metadata.json");
+            let mtime = fs::metadata(&transcript)
+                .or_else(|_| fs::metadata(&meta))
+                .or_else(|_| e.metadata())
+                .ok()?
+                .modified()
+                .ok()?;
+            Some((mtime, name, p))
+        })
+        .collect();
+    candidates.sort_by_key(|b| std::cmp::Reverse(b.0));
+
+    for (_, conv_id, conv_dir) in candidates.into_iter().take(60) {
+        let meta = conv_dir.join("metadata.json");
+        if let Some(txt) = read_head_text(&meta, 24 * 1024) {
+            if text_declares_workspace(&txt, &target_norm) {
+                return Some(conv_id);
+            }
+        }
+        let transcript = conv_dir
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if let Some(txt) = read_head_text(&transcript, 24 * 1024) {
+            if text_declares_workspace(&txt, &target_norm) {
+                return Some(conv_id);
+            }
+        }
+    }
+    None
+}
+
+fn strip_flag(vec: &mut Vec<String>, flag: &str) -> bool {
+    let before = vec.len();
+    vec.retain(|a| a != flag);
+    vec.len() != before
+}
+
+fn strip_flag_with_value(vec: &mut Vec<String>, flags: &[&str], value: &str) -> bool {
+    let mut removed = false;
+    let mut out = Vec::with_capacity(vec.len());
+    let mut i = 0;
+    while i < vec.len() {
+        let is_flag = flags.contains(&vec[i].as_str());
+        if is_flag
+            && vec
+                .get(i + 1)
+                .is_some_and(|v| v.eq_ignore_ascii_case(value))
+        {
+            removed = true;
+            i += 2;
+            continue;
+        }
+        out.push(vec[i].clone());
+        i += 1;
+    }
+    if removed {
+        *vec = out;
+    }
+    removed
+}
+
+/// Guards global resume flags so launching a brand-new working directory never
+/// pulls in a conversation from another project.
+pub fn resolve_wd_scoped_resume_args(
+    harness_id: &str,
+    project_dir: &Path,
+    mut args: Vec<String>,
+    mut extra_args: Vec<String>,
+    has_prior_spog_launch: bool,
+    agy_brain_dir: Option<&Path>,
+) -> (Vec<String>, Vec<String>, Option<String>) {
+    let label = project_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("WD");
+    match harness_id.to_ascii_lowercase().as_str() {
+        "agy" => {
+            let had_continue = strip_flag(&mut args, "--continue")
+                | strip_flag(&mut args, "-c")
+                | strip_flag(&mut extra_args, "--continue")
+                | strip_flag(&mut extra_args, "-c");
+            if !had_continue {
+                return (args, extra_args, None);
+            }
+            if let Some(conv_id) =
+                agy_brain_dir.and_then(|b| find_latest_agy_conversation_for_dir(b, project_dir))
+            {
+                args.push("--resume".to_string());
+                args.push(conv_id);
+                (
+                    args,
+                    extra_args,
+                    Some(format!("Resumed agy conversation for '{}'", label)),
+                )
+            } else {
+                (
+                    args,
+                    extra_args,
+                    Some(format!(
+                        "No prior agy session for '{}'; started fresh instead of global --continue",
+                        label
+                    )),
+                )
+            }
+        }
+        "gemini" => {
+            let had_latest = strip_flag_with_value(&mut args, &["--resume", "-r"], "latest")
+                | strip_flag_with_value(&mut extra_args, &["--resume", "-r"], "latest");
+            if !had_latest {
+                return (args, extra_args, None);
+            }
+            if has_prior_spog_launch {
+                args.push("--resume".to_string());
+                args.push("latest".to_string());
+                (args, extra_args, None)
+            } else {
+                (
+                    args,
+                    extra_args,
+                    Some(format!(
+                        "No prior gemini session for '{}'; started fresh session",
+                        label
+                    )),
+                )
+            }
+        }
+        _ => (args, extra_args, None),
+    }
+}
+
 /// Detects the most recently used installed non-shell harness on the current host.
 pub fn detect_most_recently_used_harness(
     installed: &[InstalledHarness],
@@ -1223,5 +1489,87 @@ mod tests {
             resolve_default_harness_for_project_with_mru(proj, &cfg_none, &shells_only, None)
                 .unwrap();
         assert_eq!(h_shell.def.id, "bash");
+    }
+
+    #[test]
+    fn test_agy_and_gemini_wd_scoped_resume_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brain = tmp.path().join("brain");
+        let proj_a = tmp.path().join("proj-a");
+        let proj_b = tmp.path().join("proj-b");
+        let proj_new = tmp.path().join("proj-new");
+
+        // Older conversation belongs to proj-a
+        let conv_a = brain.join("conv-aaa-111");
+        let log_a = conv_a.join(".system_generated").join("logs");
+        fs::create_dir_all(&log_a).unwrap();
+        fs::write(
+            log_a.join("transcript.jsonl"),
+            format!(
+                r#"{{"type":"init","workspaceUris":["file:///{}"]}}"#,
+                proj_a.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Newer conversation belongs to proj-b
+        let conv_b = brain.join("conv-bbb-222");
+        let log_b = conv_b.join(".system_generated").join("logs");
+        fs::create_dir_all(&log_b).unwrap();
+        fs::write(
+            log_b.join("transcript.jsonl"),
+            format!("Command Working Directory: {}\n", proj_b.to_string_lossy()),
+        )
+        .unwrap();
+
+        // 1. agy --continue on proj-a rewrites to conv-aaa-111 (ignores newer proj-b)
+        let (a_args, a_extra, a_notice) = resolve_wd_scoped_resume_args(
+            "agy",
+            &proj_a,
+            vec!["--continue".to_string()],
+            vec![],
+            true,
+            Some(&brain),
+        );
+        assert_eq!(a_args, vec!["--resume", "conv-aaa-111"]);
+        assert!(a_extra.is_empty());
+        assert!(a_notice.unwrap().contains("Resumed agy conversation"));
+
+        // 2. agy --continue on brand-new proj-new strips --continue and starts fresh
+        let (n_args, _, n_notice) = resolve_wd_scoped_resume_args(
+            "agy",
+            &proj_new,
+            vec!["--continue".to_string()],
+            vec![],
+            false,
+            Some(&brain),
+        );
+        assert!(n_args.is_empty());
+        assert!(n_notice.unwrap().contains("started fresh"));
+
+        // 3. gemini --resume latest strips on brand-new WD, preserves on previously launched WD
+        let (g_new_args, _, g_new_notice) = resolve_wd_scoped_resume_args(
+            "gemini",
+            &proj_new,
+            vec!["--resume".to_string(), "latest".to_string()],
+            vec![],
+            false,
+            None,
+        );
+        assert!(g_new_args.is_empty());
+        assert!(g_new_notice.unwrap().contains("started fresh"));
+
+        let (g_old_args, _, g_old_notice) = resolve_wd_scoped_resume_args(
+            "gemini",
+            &proj_a,
+            vec!["--resume".to_string(), "latest".to_string()],
+            vec![],
+            true,
+            None,
+        );
+        assert_eq!(g_old_args, vec!["--resume", "latest"]);
+        assert!(g_old_notice.is_none());
     }
 }

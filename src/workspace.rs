@@ -316,6 +316,7 @@ pub struct WorkspaceManager {
     pub active_tab_idx: usize,
     pub parked_session_ids: Vec<String>,
     pub active_workspace_name: Option<String>,
+    pub dirty_since_save: bool,
     next_tab_seq: usize,
     shelved: std::collections::HashMap<String, ShelvedWorkspace>,
 }
@@ -325,6 +326,28 @@ impl WorkspaceManager {
         self.active_workspace_name
             .as_deref()
             .is_some_and(|active| active.eq_ignore_ascii_case(name))
+    }
+
+    pub fn is_current_session_unsaved(&self) -> bool {
+        if self.tabs.is_empty() {
+            return false;
+        }
+        self.dirty_since_save
+            || self
+                .active_workspace_name
+                .as_deref()
+                .is_none_or(|n| n.eq_ignore_ascii_case(LAST_SESSION_NAME))
+    }
+
+    pub fn is_shelved(&self, name: &str) -> bool {
+        self.shelved.contains_key(&Self::shelve_key(name))
+    }
+
+    pub fn replace_session_id(&mut self, old_id: &str, new_id: &str) {
+        replace_session_in_view(&mut self.tabs, &mut self.parked_session_ids, old_id, new_id);
+        for view in self.shelved.values_mut() {
+            replace_session_in_view(&mut view.tabs, &mut view.parked_session_ids, old_id, new_id);
+        }
     }
 
     pub fn allocate_tab_id(&mut self) -> String {
@@ -433,6 +456,7 @@ impl WorkspaceManager {
         self.tabs = view.tabs;
         self.active_tab_idx = view.active_tab_idx.min(self.tabs.len().saturating_sub(1));
         self.parked_session_ids = view.parked_session_ids;
+        self.dirty_since_save = false;
         true
     }
 
@@ -558,6 +582,7 @@ impl WorkspaceManager {
         let snap = self.to_snapshot(name, pool);
         Self::save_snapshot_as_named(paths, &snap)?;
         self.active_workspace_name = Some(name.to_string());
+        self.dirty_since_save = false;
         Ok(())
     }
 
@@ -601,6 +626,34 @@ impl WorkspaceManager {
                 .with_context(|| format!("Failed to delete {}", file.display()))?;
         }
         Ok(())
+    }
+}
+
+fn replace_session_in_node(node: &mut LayoutNode, old_id: &str, new_id: &str) {
+    match node {
+        LayoutNode::Leaf { session_id } => {
+            if session_id == old_id {
+                *session_id = new_id.to_string();
+            }
+        }
+        LayoutNode::Split { first, second, .. } => {
+            replace_session_in_node(first, old_id, new_id);
+            replace_session_in_node(second, old_id, new_id);
+        }
+    }
+}
+
+fn replace_session_in_view(tabs: &mut [Tab], parked: &mut [String], old_id: &str, new_id: &str) {
+    for id in parked.iter_mut() {
+        if id == old_id {
+            *id = new_id.to_string();
+        }
+    }
+    for tab in tabs.iter_mut() {
+        replace_session_in_node(&mut tab.root, old_id, new_id);
+        if tab.focused_session_id == old_id {
+            tab.focused_session_id = new_id.to_string();
+        }
     }
 }
 

@@ -9,9 +9,9 @@ use crate::discovery::{
     discover_projects, filter_projects, missing_parent_folders, ProjectEntry, ProjectGroup,
 };
 use crate::harness::{
-    detect_most_recently_used_harness, first_alphabetical_installed_harness,
-    probe_installed_harnesses, resolve_default_harness_for_project_with_mru, ArgumentPreset,
-    FlagKind, HarnessRegistry, InstalledHarness,
+    default_agy_brain_dir, detect_most_recently_used_harness, first_alphabetical_installed_harness,
+    probe_installed_harnesses, resolve_default_harness_for_project_with_mru,
+    resolve_wd_scoped_resume_args, ArgumentPreset, FlagKind, HarnessRegistry, InstalledHarness,
 };
 use crate::keybind::{Action, KeyInputOutcome, KeybindEngine};
 use crate::path_env::{add_dir_to_user_path, detect_current_exe_path_status, unix_install_command};
@@ -39,6 +39,7 @@ use crate::ui::workspace_modals::{
 };
 use crate::ui::workspace_view::{
     render_workspace, SidebarFocus, WorkspaceRenderCtx, WorkspaceUiState,
+    WORKSPACE_TOP_CHROME_HEIGHT,
 };
 use crate::ui::workspace_wizard::{
     WizardLayoutTemplate, WorkspaceWizardState, WorkspaceWizardStep,
@@ -264,6 +265,7 @@ impl App {
         match self.screen {
             AppScreen::Onboarding => {
                 self.onboarding.live_session_count = self.pool.ordered_sessions().len();
+                self.onboarding.update_available = self.update_available.clone();
                 render_onboarding(
                     frame,
                     area,
@@ -755,6 +757,12 @@ impl App {
             },
             KeyCode::Char('?') => {
                 self.modal = Some(ActiveModal::QuickGuide { selected_idx: 0 });
+            }
+            KeyCode::Char('q') | KeyCode::Char('Q') => {
+                self.should_quit = true;
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') if self.update_available.is_some() => {
+                self.start_in_place_update();
             }
             KeyCode::Char('p') | KeyCode::Char('P')
                 if self.onboarding.step == OnboardingStep::Ready =>
@@ -1638,32 +1646,35 @@ impl App {
             KeyCode::Char('p') | KeyCode::Char('P')
                 if self.workspace_ui.sidebar_section == SidebarFocus::Sessions =>
             {
-                if let Some(sess) = self
-                    .pool
-                    .ordered_sessions()
-                    .get(self.workspace_ui.selected_session_idx)
-                {
-                    let id = sess.id.clone();
-                    self.workspaces.park_session(&id);
-                    self.sync_pane_sizes();
-                    self.persist_last_session();
-                }
+                let idx = self.workspace_ui.selected_session_idx;
+                self.toggle_park_sidebar_session(idx);
                 true
             }
             KeyCode::Char('x') | KeyCode::Char('X')
                 if self.workspace_ui.sidebar_section == SidebarFocus::Sessions =>
             {
-                if let Some(sess) = self
-                    .pool
-                    .ordered_sessions()
-                    .get(self.workspace_ui.selected_session_idx)
-                {
-                    let id = sess.id.clone();
-                    self.workspaces.remove_session_references(&id);
-                    self.pool.kill_session(&id);
-                    self.sync_pane_sizes();
-                    self.persist_last_session();
-                }
+                let idx = self.workspace_ui.selected_session_idx;
+                self.kill_sidebar_session(idx);
+                true
+            }
+            KeyCode::Char('r') | KeyCode::Char('R')
+                if self.workspace_ui.sidebar_section == SidebarFocus::Sessions =>
+            {
+                let idx = self.workspace_ui.selected_session_idx;
+                self.restart_sidebar_session(idx);
+                true
+            }
+            KeyCode::Char('c') | KeyCode::Char('C')
+                if self.workspace_ui.sidebar_section == SidebarFocus::Sessions =>
+            {
+                self.clean_exited_sessions();
+                true
+            }
+            KeyCode::Char('v') | KeyCode::Char('V')
+                if self.workspace_ui.sidebar_section == SidebarFocus::Sessions =>
+            {
+                let idx = self.workspace_ui.selected_session_idx;
+                self.dock_sidebar_session_as_split(idx);
                 true
             }
             KeyCode::Char('d') | KeyCode::Char('D')
@@ -3206,6 +3217,24 @@ impl App {
                     return;
                 }
             }
+            if let Some(palette_rect) = self.workspace_ui.palette_button_rect {
+                if rect_contains(palette_rect, mouse.column, mouse.row) {
+                    self.execute_action(Action::OpenCommandPalette);
+                    return;
+                }
+            }
+            if let Some(settings_rect) = self.workspace_ui.settings_button_rect {
+                if rect_contains(settings_rect, mouse.column, mouse.row) {
+                    self.execute_action(Action::OpenSettings);
+                    return;
+                }
+            }
+            if let Some(quit_rect) = self.workspace_ui.quit_button_rect {
+                if rect_contains(quit_rect, mouse.column, mouse.row) {
+                    self.execute_action(Action::Quit);
+                    return;
+                }
+            }
             if let Some(setup_rect) = self.workspace_ui.setup_button_rect {
                 if rect_contains(setup_rect, mouse.column, mouse.row) {
                     self.onboarding.step = OnboardingStep::Folders;
@@ -3466,6 +3495,46 @@ impl App {
                 self.onboarding.status_msg =
                     Some("No live sessions yet; open Launcher to start a workspace.".to_string());
             }
+            return;
+        }
+        if self
+            .onboarding
+            .update_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            if self.update_available.is_some() {
+                self.start_in_place_update();
+            } else {
+                self.open_update_check_modal();
+            }
+            return;
+        }
+        for (idx, rect_opt) in self.onboarding.header_step_rects.iter().enumerate() {
+            if rect_opt.is_some_and(|r| rect_contains(r, col, row)) {
+                self.onboarding.step = match idx {
+                    0 => OnboardingStep::Folders,
+                    1 => OnboardingStep::DefaultHarness,
+                    _ => OnboardingStep::Ready,
+                };
+                self.onboarding.selected_idx = 0;
+                self.onboarding.status_msg = None;
+                return;
+            }
+        }
+        if self
+            .onboarding
+            .header_guide_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.modal = Some(ActiveModal::QuickGuide { selected_idx: 0 });
+            return;
+        }
+        if self
+            .onboarding
+            .quit_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.should_quit = true;
             return;
         }
         if self.onboarding.step == OnboardingStep::Folders {
@@ -3809,7 +3878,188 @@ impl App {
         }
     }
 
+    fn toggle_park_sidebar_session(&mut self, idx: usize) {
+        let Some((id, title)) = self
+            .pool
+            .ordered_sessions()
+            .get(idx)
+            .map(|s| (s.id.clone(), s.title.clone()))
+        else {
+            return;
+        };
+        let is_parked = self.workspaces.parked_session_ids.iter().any(|p| p == &id);
+        if is_parked {
+            self.workspaces.unpark_to_new_tab(id, title.clone());
+            self.workspaces.dirty_since_save = true;
+            self.workspace_ui.toast = Some(format!("Opened parked session '{}'", title));
+            self.workspace_ui.sidebar_focused = false;
+        } else if self.workspaces.park_session(&id) {
+            self.workspaces.dirty_since_save = true;
+            self.workspace_ui.toast = Some(format!("Parked session '{}'", title));
+        }
+        self.sync_pane_sizes();
+        self.persist_last_session();
+    }
+
+    fn kill_sidebar_session(&mut self, idx: usize) {
+        let Some((id, title)) = self
+            .pool
+            .ordered_sessions()
+            .get(idx)
+            .map(|s| (s.id.clone(), s.title.clone()))
+        else {
+            return;
+        };
+        self.workspaces.remove_session_references(&id);
+        self.pool.kill_session(&id);
+        let remaining = self.pool.ordered_sessions().len();
+        self.workspace_ui.selected_session_idx = self
+            .workspace_ui
+            .selected_session_idx
+            .min(remaining.saturating_sub(1));
+        self.workspaces.dirty_since_save = true;
+        self.sync_pane_sizes();
+        self.persist_last_session();
+        self.workspace_ui.toast = Some(format!("Killed session '{}'", title));
+    }
+
+    fn restart_sidebar_session(&mut self, idx: usize) {
+        let Some(spec) = self.pool.ordered_sessions().get(idx).map(|s| {
+            (
+                s.id.clone(),
+                s.title.clone(),
+                s.project_dir.clone(),
+                s.harness_id.clone(),
+                s.preset_name.clone(),
+                s.extra_args.clone(),
+            )
+        }) else {
+            return;
+        };
+        let (old_id, title, project_dir, harness_id, preset_name, extra_args) = spec;
+        match self.spawn_project_session(&project_dir, &harness_id, &preset_name, extra_args) {
+            Ok(new_id) => {
+                self.workspaces.replace_session_id(&old_id, &new_id);
+                self.pool.kill_session(&old_id);
+                self.sync_pane_sizes();
+                self.persist_last_session();
+                self.workspace_ui.toast =
+                    Some(format!("Restarted session '{}' ({})", title, harness_id));
+            }
+            Err(err) => {
+                self.workspace_ui.toast = Some(format!("Restart failed: {}", err));
+            }
+        }
+    }
+
+    fn clean_exited_sessions(&mut self) {
+        let exited: Vec<String> = self
+            .pool
+            .ordered_sessions()
+            .into_iter()
+            .filter(|s| matches!(s.status, crate::session::SessionStatus::Exited(_)))
+            .map(|s| s.id.clone())
+            .collect();
+        if exited.is_empty() {
+            self.workspace_ui.toast = Some("No exited sessions to clean.".to_string());
+            return;
+        }
+        let count = exited.len();
+        for id in exited {
+            self.workspaces.remove_session_references(&id);
+            self.pool.kill_session(&id);
+        }
+        let remaining = self.pool.ordered_sessions().len();
+        self.workspace_ui.selected_session_idx = self
+            .workspace_ui
+            .selected_session_idx
+            .min(remaining.saturating_sub(1));
+        self.workspaces.dirty_since_save = true;
+        self.sync_pane_sizes();
+        self.persist_last_session();
+        self.workspace_ui.toast = Some(format!("Cleaned {} exited session(s)", count));
+    }
+
+    fn dock_sidebar_session_as_split(&mut self, idx: usize) {
+        let Some((id, title)) = self
+            .pool
+            .ordered_sessions()
+            .get(idx)
+            .map(|s| (s.id.clone(), s.title.clone()))
+        else {
+            return;
+        };
+        if !self.workspaces.parked_session_ids.iter().any(|p| p == &id) {
+            self.workspace_ui.toast =
+                Some("Park a session [P] first to dock it as a split pane.".to_string());
+            return;
+        }
+        let docked = if let Some(tab) = self.workspaces.active_tab_mut() {
+            let focused = tab.focused_session_id.clone();
+            if tab
+                .root
+                .split_leaf(&focused, SplitDirection::Vertical, 50, id.clone())
+            {
+                tab.focused_session_id = id.clone();
+                true
+            } else {
+                false
+            }
+        } else {
+            self.workspaces.unpark_to_new_tab(id.clone(), title.clone());
+            self.workspaces.dirty_since_save = true;
+            self.workspace_ui.sidebar_focused = false;
+            self.sync_pane_sizes();
+            self.persist_last_session();
+            self.workspace_ui.toast = Some(format!("Opened parked session '{}'", title));
+            return;
+        };
+        if docked {
+            self.workspaces.parked_session_ids.retain(|p| p != &id);
+            self.workspaces.dirty_since_save = true;
+            self.workspace_ui.sidebar_focused = false;
+            self.sync_pane_sizes();
+            self.persist_last_session();
+            self.workspace_ui.toast = Some(format!("Docked '{}' as split pane", title));
+        }
+    }
+
     fn handle_sidebar_mouse(&mut self, col: u16, row: u16) {
+        if self
+            .workspace_ui
+            .sidebar_sess_park_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            let idx = self.workspace_ui.selected_session_idx;
+            self.toggle_park_sidebar_session(idx);
+            return;
+        }
+        if self
+            .workspace_ui
+            .sidebar_sess_restart_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            let idx = self.workspace_ui.selected_session_idx;
+            self.restart_sidebar_session(idx);
+            return;
+        }
+        if self
+            .workspace_ui
+            .sidebar_sess_kill_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            let idx = self.workspace_ui.selected_session_idx;
+            self.kill_sidebar_session(idx);
+            return;
+        }
+        if self
+            .workspace_ui
+            .sidebar_sess_clean_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.clean_exited_sessions();
+            return;
+        }
         if self
             .workspace_ui
             .sidebar_ws_save_btn_rect
@@ -3947,20 +4197,27 @@ impl App {
                 self.modal = Some(ActiveModal::SwapHarness { selected_idx: 0 });
             }
             Action::SplitVertical => {
-                let _ = self.split_focused_pane(SplitDirection::Vertical);
+                if self.split_focused_pane(SplitDirection::Vertical).is_ok() {
+                    self.workspaces.dirty_since_save = true;
+                }
             }
             Action::SplitHorizontal => {
-                let _ = self.split_focused_pane(SplitDirection::Horizontal);
+                if self.split_focused_pane(SplitDirection::Horizontal).is_ok() {
+                    self.workspaces.dirty_since_save = true;
+                }
             }
             Action::ResizePaneGrow => self.resize_focused_pane(5),
             Action::ResizePaneShrink => self.resize_focused_pane(-5),
             Action::NewTab => {
-                let _ = self.spawn_new_default_tab();
+                if self.spawn_new_default_tab().is_ok() {
+                    self.workspaces.dirty_since_save = true;
+                }
             }
             Action::ClosePane => {
                 if let Some(focused) = self.workspaces.focused_session_id().map(str::to_string) {
                     self.workspaces.remove_session_references(&focused);
                     self.pool.kill_session(&focused);
+                    self.workspaces.dirty_since_save = true;
                     self.sync_pane_sizes();
                     self.persist_last_session();
                 }
@@ -4005,6 +4262,7 @@ impl App {
             Action::ParkSession => {
                 if let Some(focused) = self.workspaces.focused_session_id().map(str::to_string) {
                     self.workspaces.park_session(&focused);
+                    self.workspaces.dirty_since_save = true;
                     self.sync_pane_sizes();
                     self.persist_last_session();
                     self.workspace_ui.toast = Some(format!("Parked session {}", focused));
@@ -4046,6 +4304,7 @@ impl App {
         } else if tab_idx < self.workspaces.active_tab_idx {
             self.workspaces.active_tab_idx = self.workspaces.active_tab_idx.saturating_sub(1);
         }
+        self.workspaces.dirty_since_save = true;
         self.sync_pane_sizes();
         self.persist_last_session();
         self.workspace_ui.toast = Some(format!("Closed tab '{}'", tab.title));
@@ -4287,6 +4546,7 @@ impl App {
             split_ratio,
             split_direction: self.cockpit.split_direction,
             pane2,
+            launched_harnesses: Vec::new(),
         };
         self.config.remember_project_cockpit_config(&p1_dir, memory);
         let _ = self.config.save(&self.paths);
@@ -4437,11 +4697,33 @@ impl App {
                             self.cockpit.pane2.custom_args.as_deref(),
                         )
                     } else if recipe == LayoutRecipe::TwinAgents {
-                        (
-                            h1_id,
-                            p1_preset,
-                            self.cockpit.pane2.custom_args.clone().unwrap_or(p1_extra),
-                        )
+                        let same_dir = normalize_project_key(&p2_path)
+                            .eq_ignore_ascii_case(&normalize_project_key(&p1_path));
+                        if same_dir {
+                            (
+                                h1_id,
+                                p1_preset,
+                                self.cockpit.pane2.custom_args.clone().unwrap_or(p1_extra),
+                            )
+                        } else {
+                            // Never silently carry Pane 1's Resume preset onto a different/new WD.
+                            let saved_p2 = self
+                                .config
+                                .get_project_harness(&p2_path)
+                                .filter(|m| m.harness_id.eq_ignore_ascii_case(&h1_id));
+                            let preset = saved_p2
+                                .map(|m| m.preset_name.clone())
+                                .filter(|p| !p.is_empty())
+                                .unwrap_or_else(|| "Default".to_string());
+                            let extra = self
+                                .cockpit
+                                .pane2
+                                .custom_args
+                                .clone()
+                                .or_else(|| saved_p2.map(|m| m.extra_args.clone()))
+                                .unwrap_or_default();
+                            (h1_id, preset, extra)
+                        }
                     } else {
                         (
                             self.default_utility_harness_id(),
@@ -5334,6 +5616,9 @@ impl App {
             root,
             focused_session_id: primary_id,
         });
+        if self.workspaces.active_workspace_name.is_some() {
+            self.workspaces.dirty_since_save = true;
+        }
         self.workspaces.active_tab_idx = self.workspaces.tabs.len() - 1;
         self.workspace_ui.sidebar_open = self.config.sidebar_open;
         self.workspace_ui.sidebar_focused = false;
@@ -5519,13 +5804,26 @@ impl App {
             )
         };
 
+        let (args, extra_args, resume_notice) = resolve_wd_scoped_resume_args(
+            &final_harness_id,
+            project_dir,
+            args,
+            extra_args,
+            self.config
+                .has_launched_harness_in_project(project_dir, &final_harness_id),
+            default_agy_brain_dir().as_deref(),
+        );
+        if let Some(msg) = resume_notice {
+            self.workspace_ui.toast = Some(msg);
+        }
+
         let id = self.pool.allocate_id(&final_harness_id);
         let title = SessionPool::project_label(project_dir);
         self.pool.spawn_session(SessionSpawnSpec {
             id: id.clone(),
             title,
             project_dir: project_dir.to_path_buf(),
-            harness_id: final_harness_id,
+            harness_id: final_harness_id.clone(),
             preset_name: preset_name.to_string(),
             resolved_cmd,
             args,
@@ -5533,6 +5831,9 @@ impl App {
             rows: 24,
             cols: 80,
         })?;
+        self.config
+            .record_harness_launch(project_dir, &final_harness_id);
+        let _ = self.config.save(&self.paths);
         Ok(id)
     }
 
@@ -5632,11 +5933,23 @@ impl App {
             if !merge || self.workspaces.active_workspace_name.is_none() {
                 self.workspaces.active_workspace_name = Some(snap.name.clone());
             }
+            self.workspaces.dirty_since_save = merge;
             if missing_dirs > 0 {
                 self.workspace_ui.toast = Some(format!(
                     "Warning: {} restored session dir(s) missing on disk; fell back to cwd",
                     missing_dirs
                 ));
+            }
+        }
+        if !merge {
+            let named = WorkspaceManager::list_named_workspaces(&self.paths);
+            if let Some(pos) = named
+                .iter()
+                .position(|(_, _, s)| self.workspaces.is_active_workspace_name(&s.name))
+            {
+                self.workspace_ui.selected_workspace_idx = pos + 1;
+            } else {
+                self.workspace_ui.selected_workspace_idx = 0;
             }
         }
         self.workspace_ui.sidebar_open = self.config.sidebar_open;
@@ -5708,7 +6021,7 @@ impl App {
         let body_h = self
             .viewport_size
             .height
-            .saturating_sub(2 + reserved_bottom);
+            .saturating_sub(WORKSPACE_TOP_CHROME_HEIGHT + reserved_bottom);
         let sidebar_w = if self.workspace_ui.sidebar_open && self.viewport_size.width >= 48 {
             32
         } else {
@@ -5716,7 +6029,7 @@ impl App {
         };
         let viewport = Rect::new(
             sidebar_w,
-            2,
+            WORKSPACE_TOP_CHROME_HEIGHT,
             self.viewport_size.width.saturating_sub(sidebar_w),
             body_h,
         );

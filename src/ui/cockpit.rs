@@ -2,6 +2,7 @@ use crate::config::normalize_project_key;
 use crate::discovery::{ProjectEntry, ProjectGroup};
 use crate::harness::InstalledHarness;
 use crate::theme::ResolvedTheme;
+use crate::ui::header::{render_unified_header, HeaderStage, HeaderTopRow, HEADER_HEIGHT};
 use crate::workspace::{LayoutRecipe, SplitDirection};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -159,134 +160,30 @@ pub fn render_cockpit(
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
+            Constraint::Length(HEADER_HEIGHT),
             Constraint::Min(10),
             Constraint::Length(1),
         ])
         .split(area);
 
-    // Top Banner: Brand + 3-Stage Breadcrumb + Clickable Action Bar
-    let banner_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.mux.pane_border_active));
-    let banner_inner = banner_block.inner(root[0]);
-    frame.render_widget(banner_block, root[0]);
-
-    let version = option_env!("GIT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
-    let mut row1_spans = Vec::new();
-    let mut x1 = banner_inner.x;
-    let y1 = banner_inner.y;
-
-    let brand = format!(" CODE SPOG v{} ", version);
-    x1 = x1.saturating_add(brand.chars().count() as u16);
-    row1_spans.push(Span::styled(
-        brand,
-        Style::default()
-            .bg(theme.base.primary)
-            .fg(theme.base.bg)
-            .add_modifier(Modifier::BOLD),
-    ));
-
-    if let Some(ver) = &state.update_available {
-        let sep = " | ";
-        x1 = x1.saturating_add(sep.len() as u16);
-        row1_spans.push(Span::styled(sep, Style::default().fg(theme.base.secondary)));
-        let upd_lbl = format!(" [Update v{} (U)] ", ver);
-        let upd_w = upd_lbl.chars().count() as u16;
-        state.update_btn_rect = Some(Rect::new(x1, y1, upd_w, 1));
-        x1 = x1.saturating_add(upd_w);
-        row1_spans.push(Span::styled(
-            upd_lbl,
-            Style::default()
-                .bg(theme.mux.status_running)
-                .fg(theme.base.bg)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let missing_warn = if !missing_parents.is_empty() {
+        Some(format!("  |  [!] {} missing", missing_parents.len()))
     } else {
-        let theme_info = format!("  |  Theme: {}", theme.base.name);
-        x1 = x1.saturating_add(theme_info.chars().count() as u16);
-        row1_spans.push(Span::styled(
-            theme_info,
-            Style::default().fg(theme.base.secondary),
-        ));
-    }
-    if !missing_parents.is_empty() {
-        let warn = format!("  |  [!] {} missing", missing_parents.len());
-        x1 = x1.saturating_add(warn.chars().count() as u16);
-        row1_spans.push(Span::styled(
-            warn,
-            Style::default()
-                .fg(theme.mux.status_waiting)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    // Normalized top-right 3-stage navigation pill
-    let stage1_lbl = " Setup ";
-    let sep_lbl = " • ";
-    let stage2_lbl = " [Launcher] ";
-    let ws_lbl = if state.live_session_count > 0 {
-        format!(" Workspace ({} live) ", state.live_session_count)
-    } else {
-        " Workspace ".to_string()
+        None
     };
-    let nav_w = (stage1_lbl.chars().count()
-        + sep_lbl.chars().count()
-        + stage2_lbl.chars().count()
-        + sep_lbl.chars().count()
-        + ws_lbl.chars().count()) as u16;
-    let right_end = banner_inner.x.saturating_add(banner_inner.width);
-    let nav_x = right_end.saturating_sub(nav_w).max(x1.saturating_add(2));
-    let filler_len = nav_x.saturating_sub(x1) as usize;
-    if filler_len > 0 {
-        row1_spans.push(Span::raw(" ".repeat(filler_len)));
-        x1 = nav_x;
-    }
-
-    let setup_rect = push_btn_span(
-        &mut row1_spans,
-        &mut x1,
-        y1,
-        stage1_lbl,
-        Style::default().fg(theme.base.secondary),
-    );
-    state.setup_nav_rect = Some(setup_rect);
-    x1 = x1.saturating_add(sep_lbl.chars().count() as u16);
-    row1_spans.push(Span::styled(
-        sep_lbl,
-        Style::default().fg(theme.base.secondary),
-    ));
-
-    x1 = x1.saturating_add(stage2_lbl.chars().count() as u16);
-    row1_spans.push(Span::styled(
-        stage2_lbl,
-        Style::default()
-            .bg(theme.base.primary)
-            .fg(theme.base.bg)
-            .add_modifier(Modifier::BOLD),
-    ));
-    x1 = x1.saturating_add(sep_lbl.chars().count() as u16);
-    row1_spans.push(Span::styled(
-        sep_lbl,
-        Style::default().fg(theme.base.secondary),
-    ));
-
-    let ws_style = if state.live_session_count > 0 {
-        Style::default()
-            .fg(theme.mux.status_running)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.base.secondary)
+    let top = HeaderTopRow {
+        active_stage: HeaderStage::Launcher,
+        live_session_count: state.live_session_count,
+        update_available: state.update_available.as_deref(),
+        extra_status: missing_warn.as_deref().map(|w| {
+            (
+                w,
+                Style::default()
+                    .fg(theme.mux.status_waiting)
+                    .add_modifier(Modifier::BOLD),
+            )
+        }),
     };
-    let ws_w = ws_lbl.chars().count() as u16;
-    state.workspace_nav_rect = Some(Rect::new(x1, y1, ws_w, 1));
-    row1_spans.push(Span::styled(ws_lbl, ws_style));
-
-    // Row 2: Clickable Launcher Toolbar
-    let mut row2_spans = Vec::new();
-    let mut x2 = banner_inner.x;
-    let y2 = banner_inner.y.saturating_add(1);
 
     let resume_lbl = if state.has_last_session {
         " [Resume (R)] "
@@ -300,33 +197,6 @@ pub fn render_cockpit(
     } else {
         Style::default().fg(theme.base.secondary)
     };
-    state.resume_btn_rect = Some(push_btn_span(
-        &mut row2_spans,
-        &mut x2,
-        y2,
-        resume_lbl,
-        resume_style,
-    ));
-
-    let pipe = "|";
-    x2 = x2.saturating_add(1);
-    row2_spans.push(Span::styled(
-        pipe,
-        Style::default().fg(theme.base.secondary),
-    ));
-    state.new_project_btn_rect = Some(push_btn_span(
-        &mut row2_spans,
-        &mut x2,
-        y2,
-        " [+ New Project] ",
-        Style::default().fg(theme.base.text),
-    ));
-
-    x2 = x2.saturating_add(1);
-    row2_spans.push(Span::styled(
-        pipe,
-        Style::default().fg(theme.base.secondary),
-    ));
     let folders_style = if !state.has_parent_folders || !missing_parents.is_empty() {
         Style::default()
             .fg(theme.base.primary)
@@ -336,70 +206,24 @@ pub fn render_cockpit(
             .fg(theme.base.accent)
             .add_modifier(Modifier::BOLD)
     };
-    state.folders_btn_rect = Some(push_btn_span(
-        &mut row2_spans,
-        &mut x2,
-        y2,
-        " [Folders (F)] ",
-        folders_style,
-    ));
 
-    x2 = x2.saturating_add(1);
-    row2_spans.push(Span::styled(
-        pipe,
-        Style::default().fg(theme.base.secondary),
-    ));
-    state.workspaces_btn_rect = Some(push_btn_span(
-        &mut row2_spans,
-        &mut x2,
-        y2,
-        " [Workspaces (W)] ",
-        Style::default().fg(theme.base.text),
-    ));
-
-    x2 = x2.saturating_add(1);
-    row2_spans.push(Span::styled(
-        pipe,
-        Style::default().fg(theme.base.secondary),
-    ));
-    state.settings_btn_rect = Some(push_btn_span(
-        &mut row2_spans,
-        &mut x2,
-        y2,
-        " [Settings (O)] ",
-        Style::default().fg(theme.base.text),
-    ));
-
-    x2 = x2.saturating_add(1);
-    row2_spans.push(Span::styled(
-        pipe,
-        Style::default().fg(theme.base.secondary),
-    ));
-    state.guide_btn_rect = Some(push_btn_span(
-        &mut row2_spans,
-        &mut x2,
-        y2,
-        " [? Guide] ",
-        Style::default().fg(theme.base.accent),
-    ));
-
-    x2 = x2.saturating_add(1);
-    row2_spans.push(Span::styled(
-        pipe,
-        Style::default().fg(theme.base.secondary),
-    ));
-    state.quit_btn_rect = Some(push_btn_span(
-        &mut row2_spans,
-        &mut x2,
-        y2,
-        " [Quit (Q)] ",
-        Style::default().fg(theme.base.secondary),
-    ));
-
-    frame.render_widget(
-        Paragraph::new(vec![Line::from(row1_spans), Line::from(row2_spans)]),
-        banner_inner,
-    );
+    let nav = render_unified_header(frame, root[0], &top, theme, |tb| {
+        state.resume_btn_rect = tb.push_button(resume_lbl, resume_style);
+        state.new_project_btn_rect =
+            tb.push_button(" [+ New Project] ", Style::default().fg(theme.base.text));
+        state.folders_btn_rect = tb.push_button(" [Folders (F)] ", folders_style);
+        state.workspaces_btn_rect =
+            tb.push_button(" [Workspaces (W)] ", Style::default().fg(theme.base.text));
+        state.settings_btn_rect =
+            tb.push_button(" [Settings (O)] ", Style::default().fg(theme.base.text));
+        state.guide_btn_rect =
+            tb.push_button(" [Guide (?)] ", Style::default().fg(theme.base.accent));
+        state.quit_btn_rect =
+            tb.push_button(" [Quit (Q)] ", Style::default().fg(theme.base.secondary));
+    });
+    state.setup_nav_rect = nav.setup;
+    state.workspace_nav_rect = nav.workspace;
+    state.update_btn_rect = nav.update;
 
     // Split Body: Column X (Projects 52%) | Column Y (Configure & Launch 48%)
     let cols = Layout::default()

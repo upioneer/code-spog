@@ -3,6 +3,7 @@ use crate::discovery::suggest_common_project_folders;
 use crate::harness::InstalledHarness;
 use crate::path_env::{unix_install_command, PathCheckStatus};
 use crate::theme::{ResolvedTheme, Theme};
+use crate::ui::header::{render_unified_header, HeaderStage, HeaderTopRow, HEADER_HEIGHT};
 use crate::ui::CODE_SPOG_LOGO;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -65,6 +66,11 @@ pub struct OnboardingState {
     pub launcher_nav_rect: Option<Rect>,
     pub workspace_nav_rect: Option<Rect>,
     pub live_session_count: usize,
+    pub update_available: Option<String>,
+    pub update_btn_rect: Option<Rect>,
+    pub header_step_rects: [Option<Rect>; 3],
+    pub header_guide_btn_rect: Option<Rect>,
+    pub quit_btn_rect: Option<Rect>,
     pub folder_row_rects: Vec<(usize, Rect)>,
     pub harness_row_rects: Vec<(usize, Rect)>,
     pub add_folder_btn_rect: Option<Rect>,
@@ -86,6 +92,11 @@ impl Default for OnboardingState {
             launcher_nav_rect: None,
             workspace_nav_rect: None,
             live_session_count: 0,
+            update_available: None,
+            update_btn_rect: None,
+            header_step_rects: [None; 3],
+            header_guide_btn_rect: None,
+            quit_btn_rect: None,
             folder_row_rects: Vec::new(),
             harness_row_rects: Vec::new(),
             add_folder_btn_rect: None,
@@ -129,6 +140,10 @@ pub fn render_onboarding(
 ) {
     state.launcher_nav_rect = None;
     state.workspace_nav_rect = None;
+    state.update_btn_rect = None;
+    state.header_step_rects = [None; 3];
+    state.header_guide_btn_rect = None;
+    state.quit_btn_rect = None;
     state.folder_row_rects.clear();
     state.harness_row_rects.clear();
     state.add_folder_btn_rect = None;
@@ -142,91 +157,42 @@ pub fn render_onboarding(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
+            Constraint::Length(HEADER_HEIGHT),
             Constraint::Length(8),
             Constraint::Min(10),
             Constraint::Length(1),
         ])
         .split(area);
 
-    // Top row: Brand/step on left + normalized 3-stage navigation pill in top-right corner
-    let top_area = chunks[0];
-    let version = option_env!("GIT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
-    let left_brand = format!(" CODE SPOG v{} ", version);
-    let left_sub = format!("  |  {}", state.step.subtitle());
-    let stage1 = " [Setup] ";
-    let sep = " • ";
-    let stage2 = " Launcher ";
-    let stage3 = if state.live_session_count > 0 {
-        format!(" Workspace ({} live) ", state.live_session_count)
-    } else {
-        " Workspace ".to_string()
+    let step_sub = format!("  |  {}", state.step.subtitle());
+    let top = HeaderTopRow {
+        active_stage: HeaderStage::Setup,
+        live_session_count: state.live_session_count,
+        update_available: state.update_available.as_deref(),
+        extra_status: Some((&step_sub, Style::default().fg(theme.base.accent))),
     };
-
-    let nav_w = (stage1.chars().count()
-        + sep.chars().count()
-        + stage2.chars().count()
-        + sep.chars().count()
-        + stage3.chars().count()) as u16;
-    let right_end = top_area.x.saturating_add(top_area.width);
-    let min_left_end = top_area
-        .x
-        .saturating_add((left_brand.len() + left_sub.len()) as u16);
-    let nav_x = right_end.saturating_sub(nav_w).max(min_left_end + 1);
-    let filler_len = nav_x.saturating_sub(min_left_end) as usize;
-
-    let stage2_x = nav_x.saturating_add((stage1.chars().count() + sep.chars().count()) as u16);
-    let stage3_x = stage2_x.saturating_add((stage2.chars().count() + sep.chars().count()) as u16);
-    if top_area.height > 0 {
-        state.launcher_nav_rect = Some(Rect::new(
-            stage2_x,
-            top_area.y,
-            stage2.chars().count() as u16,
-            1,
-        ));
-        state.workspace_nav_rect = Some(Rect::new(
-            stage3_x,
-            top_area.y,
-            stage3.chars().count() as u16,
-            1,
-        ));
-    }
-
-    let ws_stage_style = if state.live_session_count > 0 {
-        Style::default()
-            .fg(theme.mux.status_running)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.base.secondary)
+    let active_step_idx = state.step.index();
+    let step_style = |idx: usize| {
+        if idx == active_step_idx {
+            Style::default()
+                .fg(theme.base.primary)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.base.text)
+        }
     };
-    let top_line = Line::from(vec![
-        Span::styled(
-            left_brand,
-            Style::default()
-                .bg(theme.base.primary)
-                .fg(theme.base.bg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(left_sub, Style::default().fg(theme.base.secondary)),
-        Span::raw(" ".repeat(filler_len)),
-        Span::styled(
-            stage1,
-            Style::default()
-                .fg(theme.base.bg)
-                .bg(theme.base.primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(sep, Style::default().fg(theme.base.secondary)),
-        Span::styled(
-            stage2,
-            Style::default()
-                .fg(theme.base.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(sep, Style::default().fg(theme.base.secondary)),
-        Span::styled(stage3, ws_stage_style),
-    ]);
-    frame.render_widget(Paragraph::new(top_line), top_area);
+    let nav = render_unified_header(frame, chunks[0], &top, theme, |tb| {
+        state.header_step_rects[0] = tb.push_button(" [Step 1: Folders] ", step_style(0));
+        state.header_step_rects[1] = tb.push_button(" [Step 2: Agent] ", step_style(1));
+        state.header_step_rects[2] = tb.push_button(" [Step 3: Ready] ", step_style(2));
+        state.header_guide_btn_rect =
+            tb.push_button(" [Guide (?)] ", Style::default().fg(theme.base.accent));
+        state.quit_btn_rect =
+            tb.push_button(" [Quit (Q)] ", Style::default().fg(theme.base.secondary));
+    });
+    state.launcher_nav_rect = nav.launcher;
+    state.workspace_nav_rect = nav.workspace;
+    state.update_btn_rect = nav.update;
 
     // Header logo (1 blank top row, 6 gradient + shadow logo lines)
     let logo = Paragraph::new(build_hero_logo_lines(theme)).alignment(Alignment::Center);

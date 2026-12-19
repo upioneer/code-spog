@@ -190,6 +190,7 @@ pub struct ProjectHarnessMemory {
     pub split_ratio: Option<u16>,
     pub split_direction: SplitDirection,
     pub pane2: Option<Pane2Memory>,
+    pub launched_harnesses: Vec<String>,
 }
 
 pub const DEFAULT_MAX_COCKPIT_RECENTS: usize = 5;
@@ -384,9 +385,39 @@ impl AppConfig {
         entry.extra_args = extra_args;
     }
 
-    pub fn remember_project_cockpit_config(&mut self, dir: &Path, memory: ProjectHarnessMemory) {
+    pub fn remember_project_cockpit_config(
+        &mut self,
+        dir: &Path,
+        mut memory: ProjectHarnessMemory,
+    ) {
         let key = normalize_project_key(dir);
+        if memory.launched_harnesses.is_empty() {
+            if let Some(existing) = self.project_memory.get(&key) {
+                memory.launched_harnesses = existing.launched_harnesses.clone();
+            }
+        }
         self.project_memory.insert(key, memory);
+    }
+
+    pub fn record_harness_launch(&mut self, dir: &Path, harness_id: &str) {
+        let key = normalize_project_key(dir);
+        let entry = self.project_memory.entry(key).or_default();
+        if !entry
+            .launched_harnesses
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(harness_id))
+        {
+            entry.launched_harnesses.push(harness_id.to_string());
+        }
+    }
+
+    pub fn has_launched_harness_in_project(&self, dir: &Path, harness_id: &str) -> bool {
+        let key = normalize_project_key(dir);
+        self.project_memory.get(&key).is_some_and(|m| {
+            m.launched_harnesses
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(harness_id))
+        })
     }
 
     pub fn get_project_harness(&self, dir: &Path) -> Option<&ProjectHarnessMemory> {

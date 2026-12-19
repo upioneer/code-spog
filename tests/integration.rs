@@ -615,13 +615,17 @@ fn integration_onboarding_path_detection_step() {
 
     let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
 
-    // 1. Step 1 (Folders) shows top-right 3-stage bar, padded logo, and Folders instructions
+    // 1. Step 1 (Folders) shows unified 4-row header, padded logo, and Folders instructions
     terminal.draw(|f| app.render(f)).unwrap();
     let step1_text = buffer_text(&terminal, 110, 32);
     let rows: Vec<&str> = step1_text.lines().collect();
-    assert!(rows[0].contains("[Setup]"));
-    assert!(rows[1].trim().is_empty());
-    assert!(rows[2].contains('█'));
+    assert!(rows[0].contains('╭'));
+    assert!(rows[1].contains("CODE SPOG"));
+    assert!(rows[1].contains("[Setup]"));
+    assert!(rows[2].contains("[Step 1: Folders]"));
+    assert!(rows[3].contains('╰'));
+    assert!(rows[4].trim().is_empty());
+    assert!(rows[5].contains('█'));
     assert!(step1_text.contains("[Setup]"));
     assert!(step1_text.contains("Launcher"));
     assert!(step1_text.contains("Workspace"));
@@ -1277,7 +1281,7 @@ fn integration_horizontal_split_20_80_geometry_and_scrollback() {
     app.workspaces.active_tab_idx = 0;
     app.screen = AppScreen::Workspace;
 
-    let mut terminal = Terminal::new(TestBackend::new(120, 43)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(120, 46)).unwrap();
     terminal.draw(|f| app.render(f)).unwrap();
 
     // Top pane gets ~20% height (8 rows outer -> 6 inner) and bottom gets ~80% (32 rows outer -> 30 inner).
@@ -1306,7 +1310,7 @@ fn integration_horizontal_split_20_80_geometry_and_scrollback() {
 
     // At live tail, earliest lines are outside the 6-row viewport.
     terminal.draw(|f| app.render(f)).unwrap();
-    let live_text = buffer_text(&terminal, 120, 43);
+    let live_text = buffer_text(&terminal, 120, 46);
     assert!(!live_text.contains("line-01"));
 
     // ScrollUp mouse wheel over top pane enters scrollback and updates pane title + visible lines.
@@ -1322,7 +1326,7 @@ fn integration_horizontal_split_20_80_geometry_and_scrollback() {
     assert!(scrolled_offset > 0);
 
     terminal.draw(|f| app.render(f)).unwrap();
-    let scrolled_text = buffer_text(&terminal, 120, 43);
+    let scrolled_text = buffer_text(&terminal, 120, 46);
     assert!(scrolled_text.contains(&format!("[SCROLL +{}]", scrolled_offset)));
 
     // ScrollDown reduces offset toward 0; Shift+End resets cleanly back to live output.
@@ -2128,7 +2132,7 @@ fn integration_ux_stage_navigation_clickable_launcher_and_workspace_controls() {
         .as_deref()
         .is_some_and(|t| t.contains("Tip: Click top bar buttons")));
 
-    // 5. Workspace renders unified Label (Key) controls + top-right 3-stage pill on row 0 and tabs on row 1
+    // 5. Workspace renders unified 4-row header on rows 0-3 and tabs on row 4
     terminal.draw(|f| app.render(f)).unwrap();
     let ws_text = buffer_text(&terminal, 120, 36);
     assert!(ws_text.contains("Menu: Ctrl+Space"));
@@ -2140,12 +2144,13 @@ fn integration_ux_stage_navigation_clickable_launcher_and_workspace_controls() {
     assert!(ws_text.contains("•"));
     assert!(!ws_text.contains("3. Workspace"));
     assert!(ws_text.contains("Tabs:"));
-    assert_eq!(app.workspace_ui.sidebar_button_rect.unwrap().y, 0);
-    assert_eq!(app.workspace_ui.cockpit_button_rect.unwrap().y, 0);
+    assert_eq!(app.workspace_ui.sidebar_button_rect.unwrap().y, 2);
+    assert_eq!(app.workspace_ui.cockpit_button_rect.unwrap().y, 1);
+    assert_eq!(app.workspace_ui.setup_button_rect.unwrap().y, 1);
     assert!(app.workspace_ui.setup_button_rect.unwrap().x > 60);
     assert!(app.workspace_ui.cockpit_button_rect.unwrap().x > 60);
-    assert_eq!(app.workspace_ui.tab_rects[0].1.y, 1);
-    assert_eq!(app.workspace_ui.new_tab_button_rect.unwrap().y, 1);
+    assert_eq!(app.workspace_ui.tab_rects[0].1.y, 4);
+    assert_eq!(app.workspace_ui.new_tab_button_rect.unwrap().y, 4);
 
     let help_rect = app.workspace_ui.help_button_rect.unwrap();
     app.handle_app_event(AppEvent::Mouse(MouseEvent {
@@ -3185,6 +3190,241 @@ fn integration_cockpit_ctrl_w_opens_workspace_wizard() {
         Some(ActiveModal::WorkspaceWizard(wiz)) => assert!(!wiz.return_to_launcher),
         _ => panic!("Ctrl+W did not open the workspace wizard"),
     }
+
+    app.pool.kill_all();
+}
+
+#[test]
+fn integration_unified_header_continuity_across_all_three_views() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().join("spog_unified_hdr"));
+    paths.ensure_dirs().unwrap();
+    let cfg = AppConfig {
+        onboarding_complete: true,
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::load_or_init(paths, tx).unwrap();
+    let update_tx = app.update_sender();
+    update_tx
+        .send(UpdateEvent::Available("9.9.9".to_string()))
+        .unwrap();
+    app.handle_app_event(AppEvent::Tick);
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+
+    // Verify consistent 4-row rounded header across Setup, Launcher, and Workspace
+    for screen in [
+        AppScreen::Onboarding,
+        AppScreen::Cockpit,
+        AppScreen::Workspace,
+    ] {
+        app.screen = screen;
+        terminal.draw(|f| app.render(f)).unwrap();
+        let text = buffer_text(&terminal, 120, 36);
+        let rows: Vec<&str> = text.lines().collect();
+        assert!(rows[0].contains('╭') && rows[0].contains('╮'));
+        assert!(rows[1].contains("CODE SPOG v"));
+        assert!(rows[1].contains("[Update v9.9.9 (U)]"));
+        assert!(rows[1].contains("•"));
+        assert!(rows[2].contains("[Guide (?)]"));
+        assert!(rows[2].contains("[Quit (Q)]"));
+        assert!(rows[3].contains('╰') && rows[3].contains('╯'));
+    }
+
+    // Verify Setup row-2 step buttons jump directly between steps
+    app.screen = AppScreen::Onboarding;
+    app.onboarding.step = OnboardingStep::Folders;
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    let step2_rect = app.onboarding.header_step_rects[1].unwrap();
+    assert_eq!(step2_rect.y, 2);
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: step2_rect.x + 1,
+        row: step2_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.onboarding.step, OnboardingStep::DefaultHarness);
+
+    let step3_rect = app.onboarding.header_step_rects[2].unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: step3_rect.x + 1,
+        row: step3_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.onboarding.step, OnboardingStep::Ready);
+
+    // Verify Workspace row-2 [Palette (P)], [Settings (,)], and [Quit (Q)] buttons
+    app.screen = AppScreen::Workspace;
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    let palette_rect = app.workspace_ui.palette_button_rect.unwrap();
+    assert_eq!(palette_rect.y, 2);
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: palette_rect.x + 1,
+        row: palette_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(matches!(
+        app.modal,
+        Some(ActiveModal::CommandPalette { .. })
+    ));
+    app.modal = None;
+
+    let settings_rect = app.workspace_ui.settings_button_rect.unwrap();
+    assert_eq!(settings_rect.y, 2);
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: settings_rect.x + 1,
+        row: settings_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(matches!(app.modal, Some(ActiveModal::Settings { .. })));
+    app.modal = None;
+
+    let quit_rect = app.workspace_ui.quit_button_rect.unwrap();
+    assert_eq!(quit_rect.y, 2);
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: quit_rect.x + 1,
+        row: quit_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(app.should_quit);
+
+    app.pool.kill_all();
+}
+
+#[test]
+fn integration_unsaved_session_highlighting_active_sessions_and_twin_resume_isolation() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().join("spog_part_ab"));
+    paths.ensure_dirs().unwrap();
+    let parent = dir.path().join("ws_root");
+    let proj_a = parent.join("proj-a");
+    let proj_b = parent.join("proj-b");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+
+    let cfg = AppConfig {
+        onboarding_complete: true,
+        parent_folders: vec![parent],
+        sidebar_open: true,
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = App::load_or_init(paths, tx).unwrap();
+    let shell_prog = if cfg!(windows) {
+        PathBuf::from("cmd.exe")
+    } else {
+        PathBuf::from("sh")
+    };
+    app.installed_harnesses = vec![InstalledHarness {
+        def: app.registry.find("agy").unwrap().clone(),
+        resolved: ResolvedCommand {
+            program: shell_prog.clone(),
+            prefix_args: vec![],
+            resolved_path: shell_prog,
+        },
+    }];
+
+    // 1. TwinAgents Pane 2 on a different/new WD must NOT inherit Pane 1's "Resume Last" preset
+    app.cockpit.selected_project_idx = 0; // proj-a
+    app.cockpit.selected_harness_idx = 0; // agy
+    app.cockpit.selected_preset_idx = 1; // Resume Last
+    app.cockpit.selected_recipe_idx = 1; // TwinAgents
+    app.cockpit.pane2.project_dir = Some(proj_b.clone());
+    app.cockpit.pane2.harness_idx = None;
+    app.cockpit.pane2.preset_idx = 0;
+
+    app.handle_app_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.screen, AppScreen::Workspace);
+    let spawned = app.pool.ordered_sessions();
+    assert_eq!(spawned.len(), 2);
+    let p1_sess = spawned.iter().find(|s| s.project_dir == proj_a).unwrap();
+    let p2_sess = spawned.iter().find(|s| s.project_dir == proj_b).unwrap();
+    assert_eq!(p1_sess.preset_name, "Resume Last");
+    assert_eq!(p2_sess.preset_name, "Default");
+
+    // 2. Unsaved vs saved named workspace highlighting in sidebar
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    app.workspace_ui.sidebar_open = true;
+    app.workspace_ui.sidebar_focused = false;
+    terminal.draw(|f| app.render(f)).unwrap();
+    let unsaved_text = buffer_text(&terminal, 120, 36);
+    assert!(unsaved_text.contains("Current Unsaved Session [*]"));
+
+    app.workspaces
+        .save_named_workspace(&app.paths, "ws-clean", &app.pool)
+        .unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let saved_text = buffer_text(&terminal, 120, 36);
+    assert!(saved_text.contains("Last Session (saved)"));
+    assert!(!saved_text.contains("Current Unsaved Session [*]"));
+    assert!(saved_text.contains("[active]"));
+
+    app.workspaces.dirty_since_save = true;
+    terminal.draw(|f| app.render(f)).unwrap();
+    let dirty_text = buffer_text(&terminal, 120, 36);
+    assert!(dirty_text.contains("Current Unsaved Session [*]"));
+    assert!(dirty_text.contains("[active*]"));
+
+    // 3. Active Sessions action bar: Park -> Open, Restart, and Clean Exited
+    assert!(dirty_text.contains("[Park(P)]"));
+    assert!(dirty_text.contains("[Kill(X)]"));
+    assert!(dirty_text.contains("[Rst(R)]"));
+
+    app.workspace_ui.selected_session_idx = 0;
+    let first_id_before = app.pool.ordered_sessions()[0].id.clone();
+    let park_rect = app.workspace_ui.sidebar_sess_park_btn_rect.unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: park_rect.x + 1,
+        row: park_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(app.workspaces.parked_session_ids.contains(&first_id_before));
+
+    terminal.draw(|f| app.render(f)).unwrap();
+    let parked_text = buffer_text(&terminal, 120, 36);
+    assert!(parked_text.contains("[PARK]"));
+    assert!(parked_text.contains("[Open]"));
+
+    let rst_rect = app.workspace_ui.sidebar_sess_restart_btn_rect.unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rst_rect.x + 1,
+        row: rst_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let first_id_after = app.pool.ordered_sessions()[0].id.clone();
+    assert_ne!(first_id_before, first_id_after);
+
+    app.pool.mark_exited(&first_id_after, Some(0));
+    app.workspace_ui.selected_session_idx = 0;
+    terminal.draw(|f| app.render(f)).unwrap();
+    let exited_text = buffer_text(&terminal, 120, 36);
+    assert!(exited_text.contains("[EXIT]"));
+    assert!(exited_text.contains("[Clean(C)]"));
+
+    let clean_rect = app.workspace_ui.sidebar_sess_clean_btn_rect.unwrap();
+    app.handle_app_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: clean_rect.x + 1,
+        row: clean_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.pool.ordered_sessions().len(), 1);
 
     app.pool.kill_all();
 }

@@ -2,6 +2,7 @@ pub mod arg_builder;
 pub mod cockpit;
 pub mod dir_picker;
 pub mod guide;
+pub mod header;
 pub mod modals;
 pub mod onboarding;
 pub mod workspace_modals;

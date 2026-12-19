@@ -2,6 +2,7 @@ use crate::config::AppPaths;
 use crate::keybind::KeybindEngine;
 use crate::session::{SessionPool, SessionStatus};
 use crate::theme::ResolvedTheme;
+use crate::ui::header::{render_unified_header, HeaderStage, HeaderTopRow, HEADER_HEIGHT};
 use crate::ui::BRAILLE_SPINNER;
 use crate::widgets::pty_view::{draw_pane_scrollbar, PtyView};
 use crate::workspace::WorkspaceManager;
@@ -10,6 +11,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
+
+pub const WORKSPACE_TOP_CHROME_HEIGHT: u16 = HEADER_HEIGHT + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarFocus {
@@ -34,15 +37,22 @@ pub struct WorkspaceUiState {
     pub new_tab_button_rect: Option<Rect>,
     pub split_button_rect: Option<Rect>,
     pub save_ws_button_rect: Option<Rect>,
+    pub palette_button_rect: Option<Rect>,
+    pub settings_button_rect: Option<Rect>,
     pub setup_button_rect: Option<Rect>,
     pub cockpit_button_rect: Option<Rect>,
     pub help_button_rect: Option<Rect>,
+    pub quit_button_rect: Option<Rect>,
     pub update_button_rect: Option<Rect>,
     pub sidebar_area: Option<Rect>,
     pub sidebar_sessions_area: Option<Rect>,
     pub sidebar_workspaces_area: Option<Rect>,
     pub sidebar_session_row_rects: Vec<(usize, Rect)>,
     pub sidebar_workspace_row_rects: Vec<(usize, Rect)>,
+    pub sidebar_sess_park_btn_rect: Option<Rect>,
+    pub sidebar_sess_restart_btn_rect: Option<Rect>,
+    pub sidebar_sess_kill_btn_rect: Option<Rect>,
+    pub sidebar_sess_clean_btn_rect: Option<Rect>,
     pub sidebar_ws_save_btn_rect: Option<Rect>,
     pub sidebar_ws_swap_btn_rect: Option<Rect>,
     pub sidebar_ws_add_btn_rect: Option<Rect>,
@@ -78,7 +88,7 @@ pub fn render_workspace(
     );
 
     let mut constraints = vec![
-        Constraint::Length(1),
+        Constraint::Length(HEADER_HEIGHT),
         Constraint::Length(1),
         Constraint::Min(4),
     ];
@@ -90,7 +100,15 @@ pub fn render_workspace(
         .constraints(constraints)
         .split(area);
 
-    render_controls_bar(frame, root[0], ui, ctx.update_available, theme);
+    render_workspace_header(
+        frame,
+        root[0],
+        workspaces,
+        pool,
+        ui,
+        ctx.update_available,
+        theme,
+    );
     render_tab_bar(frame, root[1], workspaces, pool, ui, theme);
 
     let main_area = root[2];
@@ -108,6 +126,10 @@ pub fn render_workspace(
         ui.sidebar_workspaces_area = None;
         ui.sidebar_session_row_rects.clear();
         ui.sidebar_workspace_row_rects.clear();
+        ui.sidebar_sess_park_btn_rect = None;
+        ui.sidebar_sess_restart_btn_rect = None;
+        ui.sidebar_sess_kill_btn_rect = None;
+        ui.sidebar_sess_clean_btn_rect = None;
         ui.sidebar_ws_save_btn_rect = None;
         ui.sidebar_ws_swap_btn_rect = None;
         ui.sidebar_ws_add_btn_rect = None;
@@ -193,7 +215,14 @@ pub fn render_workspace(
     if show_bottom_bar && root.len() > 3 {
         let mode = keybinds.mode_label();
         let default_hint = if ui.sidebar_focused {
-            "Sidebar: Section (Tab) | Select (Up/Down) | Swap/Focus (Enter) | Add (A) | Save (S) | Delete (D) | Back (Esc)"
+            match ui.sidebar_section {
+                SidebarFocus::Sessions => {
+                    "Sessions: Section (Tab) | Focus (Enter) | Park (P) | Split (V) | Restart (R) | Kill (X) | Clean (C) | Back (Esc)"
+                }
+                SidebarFocus::Workspaces => {
+                    "Workspaces: Section (Tab) | Swap (Enter) | Add (A) | Save (S) | Delete (D) | Back (Esc)"
+                }
+            }
         } else {
             "Ctrl+Space then: SplitV (|) | SplitH (_) | Resize ([/]) | Tab (C) | Close (X) | Save (W) | Sidebar (S) | Palette (P) | Launcher (K) | Quit (Q)"
         };
@@ -213,168 +242,76 @@ pub fn render_workspace(
     }
 }
 
-fn render_controls_bar(
+fn render_workspace_header(
     frame: &mut Frame<'_>,
     area: Rect,
+    workspaces: &WorkspaceManager,
+    pool: &SessionPool,
     ui: &mut WorkspaceUiState,
     update_available: Option<&str>,
     theme: &ResolvedTheme,
 ) {
+    ui.sidebar_button_rect = None;
     ui.split_button_rect = None;
+    ui.save_ws_button_rect = None;
+    ui.palette_button_rect = None;
+    ui.settings_button_rect = None;
     ui.help_button_rect = None;
+    ui.quit_button_rect = None;
     ui.setup_button_rect = None;
     ui.cockpit_button_rect = None;
     ui.update_button_rect = None;
 
-    let mut spans = Vec::new();
-    let mut cursor_x = area.x;
+    let ws_tag = workspaces
+        .active_workspace_name
+        .as_deref()
+        .map(|name| format!("  |  WS: {}", name));
+    let top = HeaderTopRow {
+        active_stage: HeaderStage::Workspace,
+        live_session_count: pool.ordered_sessions().len(),
+        update_available,
+        extra_status: ws_tag
+            .as_deref()
+            .map(|tag| (tag, Style::default().fg(theme.base.accent))),
+    };
 
-    // Unified Label (Key) left controls
     let sb_label = if ui.sidebar_open {
         " [=Sidebar (S)] "
     } else {
         " [Sidebar (S)] "
     };
-    let sb_len = sb_label.len() as u16;
-    ui.sidebar_button_rect = Some(Rect::new(cursor_x, area.y, sb_len, 1));
-    cursor_x = cursor_x.saturating_add(sb_len);
-    spans.push(Span::styled(
-        sb_label,
-        Style::default()
-            .fg(theme.base.accent)
-            .add_modifier(Modifier::BOLD),
-    ));
 
-    let split_label = " [Split (|)] ";
-    let split_w = split_label.len() as u16;
-    ui.split_button_rect = Some(Rect::new(cursor_x, area.y, split_w, 1));
-    cursor_x = cursor_x.saturating_add(split_w);
-    spans.push(Span::styled(
-        split_label,
-        Style::default()
-            .fg(theme.base.primary)
-            .add_modifier(Modifier::BOLD),
-    ));
-
-    let save_label = " [Save WS (W)] ";
-    let save_w = save_label.len() as u16;
-    ui.save_ws_button_rect = Some(Rect::new(cursor_x, area.y, save_w, 1));
-    cursor_x = cursor_x.saturating_add(save_w);
-    spans.push(Span::styled(
-        save_label,
-        Style::default()
-            .fg(theme.base.accent)
-            .add_modifier(Modifier::BOLD),
-    ));
-
-    let help_label = " [Guide (?)] ";
-    let help_w = help_label.len() as u16;
-    ui.help_button_rect = Some(Rect::new(cursor_x, area.y, help_w, 1));
-    cursor_x = cursor_x.saturating_add(help_w);
-    spans.push(Span::styled(
-        help_label,
-        Style::default()
-            .fg(theme.base.accent)
-            .add_modifier(Modifier::BOLD),
-    ));
-
-    if let Some(ver) = update_available {
-        let upd_label = format!(" [Update v{} (U)] ", ver);
-        let upd_w = upd_label.len() as u16;
-        ui.update_button_rect = Some(Rect::new(cursor_x, area.y, upd_w, 1));
-        cursor_x = cursor_x.saturating_add(upd_w);
-        spans.push(Span::styled(
-            upd_label,
-            Style::default()
-                .fg(theme.mux.status_running)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    // Normalized top-right 3-stage navigation pill
-    let stage1 = " Setup ";
-    let sep = " • ";
-    let stage2 = " Launcher ";
-    let stage3 = " [Workspace] ";
-    let full_w = (stage1.chars().count()
-        + sep.chars().count()
-        + stage2.chars().count()
-        + sep.chars().count()
-        + stage3.chars().count()) as u16;
-    let compact_w = (stage2.chars().count() + sep.chars().count() + stage3.chars().count()) as u16;
-    let right_end = area.x.saturating_add(area.width);
-
-    if cursor_x.saturating_add(2 + full_w) <= right_end {
-        let nav_x = right_end.saturating_sub(full_w);
-        let filler = nav_x.saturating_sub(cursor_x) as usize;
-        if filler > 0 {
-            spans.push(Span::raw(" ".repeat(filler)));
-            cursor_x = nav_x;
-        }
-        let s1_w = stage1.chars().count() as u16;
-        ui.setup_button_rect = Some(Rect::new(cursor_x, area.y, s1_w, 1));
-        cursor_x = cursor_x.saturating_add(s1_w);
-        spans.push(Span::styled(
-            stage1,
-            Style::default().fg(theme.base.secondary),
-        ));
-
-        cursor_x = cursor_x.saturating_add(sep.chars().count() as u16);
-        spans.push(Span::styled(sep, Style::default().fg(theme.base.secondary)));
-
-        let s2_w = stage2.chars().count() as u16;
-        ui.cockpit_button_rect = Some(Rect::new(cursor_x, area.y, s2_w, 1));
-        spans.push(Span::styled(
-            stage2,
+    let nav = render_unified_header(frame, area, &top, theme, |tb| {
+        ui.sidebar_button_rect = tb.push_button(
+            sb_label,
             Style::default()
                 .fg(theme.base.accent)
                 .add_modifier(Modifier::BOLD),
-        ));
-
-        spans.push(Span::styled(sep, Style::default().fg(theme.base.secondary)));
-        spans.push(Span::styled(
-            stage3,
+        );
+        ui.split_button_rect = tb.push_button(
+            " [Split (|)] ",
             Style::default()
-                .bg(theme.base.primary)
-                .fg(theme.base.bg)
+                .fg(theme.base.primary)
                 .add_modifier(Modifier::BOLD),
-        ));
-    } else if cursor_x.saturating_add(1 + compact_w) <= right_end {
-        let nav_x = right_end.saturating_sub(compact_w);
-        let filler = nav_x.saturating_sub(cursor_x) as usize;
-        if filler > 0 {
-            spans.push(Span::raw(" ".repeat(filler)));
-            cursor_x = nav_x;
-        }
-        let s2_w = stage2.chars().count() as u16;
-        ui.cockpit_button_rect = Some(Rect::new(cursor_x, area.y, s2_w, 1));
-        spans.push(Span::styled(
-            stage2,
+        );
+        ui.save_ws_button_rect = tb.push_button(
+            " [Save WS (W)] ",
             Style::default()
                 .fg(theme.base.accent)
                 .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(sep, Style::default().fg(theme.base.secondary)));
-        spans.push(Span::styled(
-            stage3,
-            Style::default()
-                .bg(theme.base.primary)
-                .fg(theme.base.bg)
-                .add_modifier(Modifier::BOLD),
-        ));
-    } else {
-        let launcher_label = " [Launcher (K)] ";
-        let launcher_w = launcher_label.len() as u16;
-        ui.cockpit_button_rect = Some(Rect::new(cursor_x, area.y, launcher_w, 1));
-        spans.push(Span::styled(
-            launcher_label,
-            Style::default()
-                .fg(theme.base.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        );
+        ui.palette_button_rect =
+            tb.push_button(" [Palette (P)] ", Style::default().fg(theme.base.text));
+        ui.settings_button_rect =
+            tb.push_button(" [Settings (,)] ", Style::default().fg(theme.base.text));
+        ui.help_button_rect =
+            tb.push_button(" [Guide (?)] ", Style::default().fg(theme.base.accent));
+        ui.quit_button_rect =
+            tb.push_button(" [Quit (Q)] ", Style::default().fg(theme.base.secondary));
+    });
+    ui.setup_button_rect = nav.setup;
+    ui.cockpit_button_rect = nav.launcher;
+    ui.update_button_rect = nav.update;
 }
 
 fn render_tab_bar(
@@ -477,6 +414,10 @@ fn render_sidebar(
 ) {
     ui.sidebar_session_row_rects.clear();
     ui.sidebar_workspace_row_rects.clear();
+    ui.sidebar_sess_park_btn_rect = None;
+    ui.sidebar_sess_restart_btn_rect = None;
+    ui.sidebar_sess_kill_btn_rect = None;
+    ui.sidebar_sess_clean_btn_rect = None;
     ui.sidebar_ws_save_btn_rect = None;
     ui.sidebar_ws_swap_btn_rect = None;
     ui.sidebar_ws_add_btn_rect = None;
@@ -490,6 +431,7 @@ fn render_sidebar(
 
     let sessions = pool.ordered_sessions();
     let sess_count = sessions.len();
+    let focused_id = workspaces.focused_session_id();
     let sess_items: Vec<ListItem<'_>> = if sessions.is_empty() {
         vec![ListItem::new("(no running sessions)")]
     } else {
@@ -497,12 +439,40 @@ fn render_sidebar(
             .iter()
             .map(|s| {
                 let parked = workspaces.parked_session_ids.iter().any(|id| id == &s.id);
-                let tag = if parked { "PARK" } else { s.status.label() };
-                ListItem::new(format!("[{}] {} ({})", tag, s.title, s.harness_id))
+                let shelved_ws = workspaces.shelved_workspace_for_session(&s.id);
+                let is_focused = focused_id == Some(s.id.as_str());
+                let (tag, style) = if matches!(s.status, SessionStatus::Exited(_)) {
+                    (
+                        "[EXIT]".to_string(),
+                        Style::default().fg(theme.base.secondary),
+                    )
+                } else if parked {
+                    (
+                        "[PARK]".to_string(),
+                        Style::default().fg(theme.mux.status_waiting),
+                    )
+                } else if let Some(ws_name) = shelved_ws {
+                    let short: String = ws_name.chars().take(6).collect();
+                    (
+                        format!("[BG:{}]", short),
+                        Style::default().fg(theme.base.accent),
+                    )
+                } else if is_focused {
+                    (
+                        "[*]".to_string(),
+                        Style::default()
+                            .fg(theme.mux.status_running)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    ("[OPEN]".to_string(), Style::default().fg(theme.base.text))
+                };
+                ListItem::new(format!("{} {} ({})", tag, s.title, s.harness_id)).style(style)
             })
             .collect()
     };
-    let sess_border = if ui.sidebar_focused && ui.sidebar_section == SidebarFocus::Sessions {
+    let sess_is_focused = ui.sidebar_focused && ui.sidebar_section == SidebarFocus::Sessions;
+    let sess_border = if sess_is_focused {
         theme.mux.pane_border_active
     } else {
         theme.mux.pane_border_inactive
@@ -513,56 +483,190 @@ fn render_sidebar(
         .border_style(Style::default().fg(sess_border))
         .style(Style::default().bg(theme.mux.sidebar_bg));
     let sess_inner = sess_block.inner(chunks[0]);
-    let sess_list = List::new(sess_items).block(sess_block).highlight_style(
-        Style::default()
-            .bg(theme.base.primary)
-            .fg(theme.base.bg)
-            .add_modifier(Modifier::BOLD),
-    );
-    let mut sess_state = ListState::default();
-    if sess_count > 0 {
-        sess_state.select(Some(ui.selected_session_idx.min(sess_count - 1)));
-    }
-    frame.render_stateful_widget(sess_list, chunks[0], &mut sess_state);
-    if sess_count > 0 {
-        let vis = sess_inner.height as usize;
-        let off = sess_state.offset();
-        for (row_offset, idx) in (off..sess_count.min(off + vis)).enumerate() {
-            ui.sidebar_session_row_rects.push((
-                idx,
-                Rect::new(
-                    sess_inner.x,
-                    sess_inner.y + row_offset as u16,
-                    sess_inner.width,
-                    1,
-                ),
-            ));
+    frame.render_widget(sess_block, chunks[0]);
+
+    if sess_inner.height > 0 {
+        let sess_parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(sess_inner);
+        let sess_highlight = if sess_is_focused {
+            Style::default()
+                .bg(theme.base.primary)
+                .fg(theme.base.bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .bg(theme.mux.sidebar_bg)
+                .add_modifier(Modifier::BOLD)
+        };
+        let sess_list = List::new(sess_items)
+            .style(Style::default().bg(theme.mux.sidebar_bg))
+            .highlight_style(sess_highlight);
+        let mut sess_state = ListState::default();
+        if sess_count > 0 {
+            sess_state.select(Some(ui.selected_session_idx.min(sess_count - 1)));
+        }
+        frame.render_stateful_widget(sess_list, sess_parts[0], &mut sess_state);
+        if sess_count > 0 {
+            let vis = sess_parts[0].height as usize;
+            let off = sess_state.offset();
+            for (row_offset, idx) in (off..sess_count.min(off + vis)).enumerate() {
+                ui.sidebar_session_row_rects.push((
+                    idx,
+                    Rect::new(
+                        sess_parts[0].x,
+                        sess_parts[0].y + row_offset as u16,
+                        sess_parts[0].width,
+                        1,
+                    ),
+                ));
+            }
+
+            let sel_sess = sessions
+                .get(ui.selected_session_idx.min(sess_count - 1))
+                .copied();
+            let sel_exited = sel_sess.is_some_and(|s| matches!(s.status, SessionStatus::Exited(_)));
+            let sel_parked = sel_sess
+                .is_some_and(|s| workspaces.parked_session_ids.iter().any(|id| id == &s.id));
+
+            let mut bx = sess_parts[1].x;
+            let by = sess_parts[1].y;
+            let mut s_spans = Vec::new();
+            if sel_exited {
+                let rst_lbl = "[Rst(R)]";
+                let w = rst_lbl.len() as u16;
+                ui.sidebar_sess_restart_btn_rect = Some(Rect::new(bx, by, w, 1));
+                bx = bx.saturating_add(w + 1);
+                s_spans.push(Span::styled(
+                    rst_lbl,
+                    Style::default()
+                        .fg(theme.base.primary)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                s_spans.push(Span::raw(" "));
+
+                let kill_lbl = "[Kill(X)]";
+                let kw = kill_lbl.len() as u16;
+                ui.sidebar_sess_kill_btn_rect = Some(Rect::new(bx, by, kw, 1));
+                bx = bx.saturating_add(kw + 1);
+                s_spans.push(Span::styled(
+                    kill_lbl,
+                    Style::default()
+                        .fg(theme.mux.status_waiting)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                s_spans.push(Span::raw(" "));
+
+                let cln_lbl = "[Clean(C)]";
+                let cw = cln_lbl.len() as u16;
+                ui.sidebar_sess_clean_btn_rect = Some(Rect::new(bx, by, cw, 1));
+                s_spans.push(Span::styled(
+                    cln_lbl,
+                    Style::default()
+                        .fg(theme.base.accent)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                let park_lbl = if sel_parked { "[Open]" } else { "[Park(P)]" };
+                let pw = park_lbl.len() as u16;
+                ui.sidebar_sess_park_btn_rect = Some(Rect::new(bx, by, pw, 1));
+                bx = bx.saturating_add(pw + 1);
+                s_spans.push(Span::styled(
+                    park_lbl,
+                    Style::default()
+                        .fg(theme.base.accent)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                s_spans.push(Span::raw(" "));
+
+                let kill_lbl = "[Kill(X)]";
+                let kw = kill_lbl.len() as u16;
+                ui.sidebar_sess_kill_btn_rect = Some(Rect::new(bx, by, kw, 1));
+                bx = bx.saturating_add(kw + 1);
+                s_spans.push(Span::styled(
+                    kill_lbl,
+                    Style::default()
+                        .fg(theme.mux.status_waiting)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                s_spans.push(Span::raw(" "));
+
+                let rst_lbl = "[Rst(R)]";
+                let rw = rst_lbl.len() as u16;
+                ui.sidebar_sess_restart_btn_rect = Some(Rect::new(bx, by, rw, 1));
+                s_spans.push(Span::styled(
+                    rst_lbl,
+                    Style::default()
+                        .fg(theme.base.primary)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            frame.render_widget(
+                Paragraph::new(Line::from(s_spans))
+                    .style(Style::default().bg(theme.mux.sidebar_bg)),
+                sess_parts[1],
+            );
         }
     }
 
     let named = WorkspaceManager::list_named_workspaces(paths);
-    let mut ws_items = vec![ListItem::new("Last Session (auto-saved)")];
-    for (_, _, snap) in &named {
-        let active_tag = if workspaces.is_active_workspace_name(&snap.name) {
+    let unsaved = workspaces.is_current_session_unsaved();
+    let row0_item = if unsaved {
+        ListItem::new("Current Unsaved Session [*]").style(
+            Style::default()
+                .fg(theme.mux.status_waiting)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        ListItem::new("Last Session (saved)").style(Style::default().fg(theme.base.secondary))
+    };
+    let mut ws_items = vec![row0_item];
+    let mut active_named_row: Option<usize> = None;
+    for (i, (_, _, snap)) in named.iter().enumerate() {
+        let is_active = workspaces.is_active_workspace_name(&snap.name);
+        if is_active {
+            active_named_row = Some(i + 1);
+        }
+        let status_tag = if is_active && workspaces.dirty_since_save {
+            " [active*]"
+        } else if is_active {
             " [active]"
+        } else if workspaces.is_shelved(&snap.name) {
+            " [live]"
         } else {
             ""
         };
-        ws_items.push(ListItem::new(format!(
-            "{} ({} tabs){}",
-            snap.name,
-            snap.tabs.len(),
-            active_tag
-        )));
+        let row_style = if is_active && workspaces.dirty_since_save {
+            Style::default().fg(theme.mux.status_waiting)
+        } else if is_active {
+            Style::default()
+                .fg(theme.mux.status_running)
+                .add_modifier(Modifier::BOLD)
+        } else if workspaces.is_shelved(&snap.name) {
+            Style::default().fg(theme.base.accent)
+        } else {
+            Style::default().fg(theme.base.text)
+        };
+        ws_items.push(
+            ListItem::new(format!(
+                "{} ({} tabs){}",
+                snap.name,
+                snap.tabs.len(),
+                status_tag
+            ))
+            .style(row_style),
+        );
     }
     let selected_ws_idx = ui.selected_workspace_idx.min(named.len());
     let can_add = selected_ws_idx > 0
         && named
             .get(selected_ws_idx - 1)
             .is_some_and(|(_, _, snap)| !workspaces.is_active_workspace_name(&snap.name));
-    let can_swap = selected_ws_idx == 0 || can_add;
+    let can_swap = (selected_ws_idx == 0 && !unsaved) || can_add;
+    let ws_is_focused = ui.sidebar_focused && ui.sidebar_section == SidebarFocus::Workspaces;
     let ws_title = " Workspaces ";
-    let ws_border = if ui.sidebar_focused && ui.sidebar_section == SidebarFocus::Workspaces {
+    let ws_border = if ws_is_focused {
         theme.mux.pane_border_active
     } else {
         theme.mux.pane_border_inactive
@@ -582,16 +686,36 @@ fn render_sidebar(
             .split(ws_inner);
 
         let ws_count = ws_items.len();
-        let ws_list = List::new(ws_items)
-            .style(Style::default().bg(theme.mux.sidebar_bg))
-            .highlight_style(
+        let (ws_highlight_idx, ws_highlight_style) = if ws_is_focused {
+            (
+                Some(selected_ws_idx),
                 Style::default()
                     .bg(theme.base.primary)
                     .fg(theme.base.bg)
                     .add_modifier(Modifier::BOLD),
-            );
+            )
+        } else if unsaved {
+            (
+                Some(0),
+                Style::default()
+                    .bg(theme.mux.status_waiting)
+                    .fg(theme.base.bg)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (
+                active_named_row,
+                Style::default()
+                    .bg(theme.mux.sidebar_bg)
+                    .fg(theme.mux.status_running)
+                    .add_modifier(Modifier::BOLD),
+            )
+        };
+        let ws_list = List::new(ws_items)
+            .style(Style::default().bg(theme.mux.sidebar_bg))
+            .highlight_style(ws_highlight_style);
         let mut ws_state = ListState::default();
-        ws_state.select(Some(selected_ws_idx));
+        ws_state.select(ws_highlight_idx);
         frame.render_stateful_widget(ws_list, ws_parts[0], &mut ws_state);
 
         let vis = ws_parts[0].height as usize;

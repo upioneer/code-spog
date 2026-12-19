@@ -11,7 +11,7 @@
 
 Stop juggling terminals. SPOG runs all your coding agents side by side in one fast terminal workspace — and your agents survive everything: workspace swaps, reboots, Monday mornings.
 
-![Code SPOG Demo](project_details/changelog/v0.4.0/demo.gif)
+![Code SPOG Demo](project_details/changelog/v0.5.0/demo.gif)
 
 ## Why SPOG?
 
@@ -23,7 +23,10 @@ Stop juggling terminals. SPOG runs all your coding agents side by side in one fa
 
 ## Features
 
-* **Live workspaces** — named layouts that capture tabs, splits, and parked sessions; switching never kills anything, and autosaved Last Session survives restarts.
+* **Unified navigation header**: consistent rounded header across Setup, Launcher, and Workspace with standardized `Label (Key)` buttons (including `Sidebar (S)`).
+* **Live workspaces & unsaved tracking**: named layouts capture tabs, splits, and parked sessions; switching never kills anything, and Row 0 highlights `Current Unsaved Session [*]` only when unsaved mutations exist.
+* **Actionable Active Sessions**: sidebar status badges (`[*]`, `[OPEN]`, `[BG:<ws>]`, `[PARK]`, `[EXIT]`) with clickable and keyboard controls (`Park`, `Open`, `Restart`, `Kill`, `Clean`, and `V` to dock into a vertical split).
+* **Working directory scoped resume**: `agy` (`--continue`) and `gemini` (`--resume latest`) presets resolve strictly to the active folder or start clean in new directories, with isolated Pane 2 presets across distinct folders.
 * **Split panes & tabs** — vertical/horizontal splits from 20/80 to 80/20, per-project split memory, scrollbars with click-drag history scrub.
 * **Workspace wizard (`Ctrl+W`)** — declare 1–4 panes with exact ratios, working directory, and harness each, then save, launch, or both.
 * **Clickable Launcher** — fuzzy project search, harness/preset cards per pane, layout recipes, resume-last-session, and one-click splits.
@@ -32,11 +35,11 @@ Stop juggling terminals. SPOG runs all your coding agents side by side in one fa
 * **Self-updating dual binaries** — `code-spog` and `spog` stay byte-identical and update in place from GitHub releases.
 * **27 themes + code-scaffold sync** — one theme across both apps when you run them together.
 
-![Code SPOG Onboarding](project_details/changelog/v0.4.0/demo_splash.png)
+![Code SPOG Onboarding](project_details/changelog/v0.5.0/demo_splash.png)
 
 ## Supported Agents
 
-Muse · Antigravity · Muse · Claude Code · Gemini CLI · OpenAI Codex · OpenCode · `pwsh` / `cmd` / `bash` — each with curated presets. Full table: [docs/harnesses.md](docs/harnesses.md).
+Muse · Antigravity · Claude Code · Gemini CLI · OpenAI Codex · OpenCode · `pwsh` / `cmd` / `bash` — each with curated presets. Full table: [docs/harnesses.md](docs/harnesses.md).
 
 ## Install
 
@@ -57,7 +60,7 @@ Full key map: [docs/keybindings.md](docs/keybindings.md).
 ## Roadmap & Changelog
 
 * See [roadmap.md](project_details/roadmap.md) for upcoming `code-scaffold` two way handoffs, cross harness context priming, Agent Chat Room, Boss agent orchestrator, and Telegram headless bridge plans.
-* See [v0.4.0 Changelog](project_details/changelog/v0.4.0/readme.md), [v0.3.0 Changelog](project_details/changelog/v0.3.0/readme.md), [v0.2.1 Changelog](project_details/changelog/v0.2.1/readme.md), [v0.2.0 Changelog](project_details/changelog/v0.2.0/readme.md), and [v0.1.0 Changelog](project_details/changelog/v0.1.0/readme.md) for versioned release notes and captures.
+* See [v0.5.0 Changelog](project_details/changelog/v0.5.0/readme.md), [v0.4.0 Changelog](project_details/changelog/v0.4.0/readme.md), [v0.3.0 Changelog](project_details/changelog/v0.3.0/readme.md), [v0.2.1 Changelog](project_details/changelog/v0.2.1/readme.md), [v0.2.0 Changelog](project_details/changelog/v0.2.0/readme.md), and [v0.1.0 Changelog](project_details/changelog/v0.1.0/readme.md) for versioned release notes and captures.
 
 ## License
 
